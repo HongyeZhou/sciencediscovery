@@ -681,3 +681,5 @@
 .settings-skeleton-row + .settings-skeleton-row { border-top: 1px solid #ededed; }
 .settings-skeleton-row .settings-skeleton-block { height: 12px; }
 .settings-skeleton-row .settings-skeleton-block.is-name { height: 26px; }
+
+.model-usage-settings .secondary-button { border-radius: 12px; }
