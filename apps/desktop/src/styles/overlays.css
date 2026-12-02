@@ -517,7 +517,7 @@
 }
 .settings-section .seg-pills button {
   padding: 5px 14px;
-  border-radius: 6px;
+  border-radius: 12px;
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
@@ -561,7 +561,7 @@
 }
 .settings-section .about-card .about-actions button {
   padding: 6px 14px;
-  border-radius: 6px;
+  border-radius: 12px;
   font-size: 12px;
   font-weight: 650;
 }

@@ -683,3 +683,5 @@
 .settings-skeleton-row .settings-skeleton-block.is-name { height: 26px; }
 
 .environment-details-header > button, .environment-setup-progress > button, .machine-actions > button { border-radius: 12px; }
+
+.model-usage-settings .secondary-button { border-radius: 12px; }
