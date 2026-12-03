@@ -5946,8 +5946,3 @@ body.is-resizing {
 .search-hit-label, .search-hit-detail, .search-hit-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .panel-icon-button { border-radius: var(--radius-s); }
-
-.evolve-json-row select,
-.field-combo-input,
-.settings-modal .model-form .field-combo-input,
-.wizard-page .model-form .field-combo-input { border-radius: var(--radius-m); }
