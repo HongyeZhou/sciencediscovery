@@ -511,7 +511,7 @@
 .settings-section .seg-pills {
   display: inline-flex;
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: var(--radius-l);
   background: var(--surface-subtle);
   padding: 2px;
 }
@@ -561,7 +561,7 @@
 }
 .settings-section .about-card .about-actions button {
   padding: 6px 14px;
-  border-radius: 12px;
+  border-radius: 6px;
   font-size: 12px;
   font-weight: 650;
 }
