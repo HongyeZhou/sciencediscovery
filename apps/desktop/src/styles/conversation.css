@@ -568,10 +568,12 @@
 .turn-artifact {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   width: 100%;
   min-width: 0;
-  padding: 10px 12px;
+  /* The design's card is 83px tall: a 40px tile and 20px above and below it
+     (#2392). */
+  padding: 20px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-m);
   background: var(--surface);
@@ -596,9 +598,9 @@
   display: grid;
   flex: 0 0 auto;
   place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-s);
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-m);
   background: var(--surface-soft);
   color: var(--text-secondary);
 }
@@ -620,8 +622,8 @@
 .turn-artifact-name {
   overflow: hidden;
   color: var(--text-strong);
-  font-size: 13px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -639,6 +641,20 @@
   overflow: hidden;
   min-width: 0;
   text-overflow: ellipsis;
+}
+
+/* A card is a door into the panel, and the chevron at its far edge says so. */
+.turn-artifact-chev {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+.turn-artifact-chev svg {
+  width: 16px;
+  height: 16px;
 }
 .turn-artifact-badge {
   padding: 0 5px;

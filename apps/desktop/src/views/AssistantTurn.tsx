@@ -935,6 +935,9 @@ export const AssistantTurns = memo(function AssistantTurns({
   // run. The exception is a completion payload that arrives without a streamed
   // body — the run has already ended when it exists, and it is the answer.
   const shown = live ? undefined : answer;
+  // The reply's own actions close the turn under the files it handed over, so
+  // they are drawn once, after the artifact cards (#2392).
+  const reply = shown === undefined ? (showFinal ? finalBody : undefined) : shown.content;
   const decide = (request: PermissionRequest, decision: PermissionDecision) => {
     // An `allow_matching` answer decides every pending sibling, and it does so
     // server-side — recording the group key locks those cards in the same tick
@@ -997,7 +1000,6 @@ export const AssistantTurns = memo(function AssistantTurns({
         {stalled}
         <RunStatusLine aboveFiles={written} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
         <RunDuration run={run} />
-        {!live && usage ? <div className="answer-tools">{usage}</div> : null}
         {run.terminal ? (
           <TurnArtifactStrip
             artifacts={artifacts}
@@ -1005,6 +1007,7 @@ export const AssistantTurns = memo(function AssistantTurns({
             onOpenArtifactPanel={onOpenArtifactPanel}
           />
         ) : null}
+        {!live && usage ? <div className="answer-tools">{usage}</div> : null}
         {run.autoAuthorizedNetworks.map((entry) => (
           <div className="status-strip" key={entry.authorizationId}>
             {TEXT.conversation.sandboxNetworkAuthorized({
@@ -1052,24 +1055,21 @@ export const AssistantTurns = memo(function AssistantTurns({
           {stalled}
           {shown === undefined ? null : (
             <AnswerBlock
-              actions={!live}
+              actions={false}
               answered={answered}
               content={shown.content}
-              onBranch={onBranch}
               live={live && !shown.settled}
               onReferenceClick={onReferenceClick}
               references={citations}
               truncated={shown.truncated}
-              usage={usage}
               workspaceMedia={workspaceMedia}
             />
           )}
           {showFinal ? (
             <AnswerBlock
-              actions
+              actions={false}
               answered={answered}
               content={finalBody}
-              usage={usage}
               onBranch={onBranch}
               onReferenceClick={onReferenceClick}
               references={citations}
@@ -1098,6 +1098,9 @@ export const AssistantTurns = memo(function AssistantTurns({
           onOpenArtifactPanel={onOpenArtifactPanel}
         />
       ) : null}
+      {/* The reply's actions close the turn under the files it handed over,
+          as the design draws them (#2392). */}
+      {!live && reply !== undefined ? <AnswerTools content={reply} onBranch={onBranch} usage={usage} /> : null}
       <PendingCards asked={asked} context={tools} requests={pending} />
       <RefusedPermissionRow requests={refused} />
     </>

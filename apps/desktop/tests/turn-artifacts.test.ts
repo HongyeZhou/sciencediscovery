@@ -27,6 +27,8 @@ function output(over: {
   executionRunIds?: string[];
   version?: number;
   createdAt?: string;
+  /** When the artifact itself was first declared. */
+  artifactCreatedAt?: string;
   baseVersionId?: string;
 } = {}) {
   seq += 1;
@@ -37,7 +39,7 @@ function output(over: {
       id: artifactId,
       kind: over.kind ?? "report",
       name: over.name ?? `${artifactId}.md`,
-      createdAt: "2026-11-19T10:00:00.000Z",
+      createdAt: over.artifactCreatedAt ?? "2026-11-19T10:00:00.000Z",
       createdInSessionId: "s1",
       createdInSessionTitle: "Session",
       currentVersion: over.version ?? 1,
@@ -127,14 +129,16 @@ test("the ordinal wins over a later timestamp, which import reorders", () => {
   assert.equal(result.visible[0]!.version.version, 3);
 });
 
-test("rows are ordered by kind, then newest first, and mark an update", () => {
-  const figure = output({ artifactId: "a-figure", kind: "figure", version: 1 });
-  const report = output({ artifactId: "b-report", kind: "report", version: 2 });
-  const dataset = output({ artifactId: "c-dataset", kind: "dataset", version: 1, baseVersionId: "c-v0" });
+test("rows are ordered by declaration, oldest first, and mark an update", () => {
+  // The strip lists a turn's artifacts in the order the model declared them,
+  // which is the order its answer presents them in (#2392), not by kind.
+  const figure = output({ artifactCreatedAt: "2026-11-19T10:00:01.000Z", artifactId: "a-figure", kind: "figure", version: 1 });
+  const report = output({ artifactCreatedAt: "2026-11-19T10:00:03.000Z", artifactId: "b-report", kind: "report", version: 2 });
+  const dataset = output({ artifactCreatedAt: "2026-11-19T10:00:02.000Z", artifactId: "c-dataset", kind: "dataset", version: 1, baseVersionId: "c-v0" });
 
   const result = turnArtifacts([figure, dataset, report] as never, "run-1", RUNS);
-  assert.deepEqual(result.visible.map((row) => row.artifact.id), ["b-report", "a-figure", "c-dataset"]);
-  assert.equal(result.visible[2]!.updated, true);
+  assert.deepEqual(result.visible.map((row) => row.artifact.id), ["a-figure", "c-dataset", "b-report"]);
+  assert.equal(result.visible[1]!.updated, true);
   assert.equal(result.visible[0]!.updated, false);
 });
 
