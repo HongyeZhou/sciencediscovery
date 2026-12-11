@@ -3449,7 +3449,9 @@ body.is-resizing-sidebar .sidebar-splitter::after {
 
 .panel-list-row {
   width: 100%;
-  min-height: 36px;
+  /* The design's rows are 52px apart (#2393). */
+  min-height: 52px;
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3465,6 +3467,14 @@ body.is-resizing-sidebar .sidebar-splitter::after {
   height: 15px;
   flex: 0 0 15px;
   color: #777;
+}
+
+/* A file's mark in the colour of its type, the badge the attachment cards
+   use (#2393). */
+.panel-list-row .file-badge {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
 }
 
 .panel-list-row .label {
@@ -3496,6 +3506,18 @@ body.is-resizing-sidebar .sidebar-splitter::after {
 .panel-list-row.is-active {
   background: #ededed;
   color: #191919;
+}
+
+/* The selected row carries a dark bar on its left edge (#2393). */
+.panel-list-row.is-active::before {
+  content: "";
+  position: absolute;
+  top: 13px;
+  bottom: 13px;
+  left: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: #191919;
 }
 
 .panel-list-row.is-folder {
@@ -3888,6 +3910,13 @@ body.is-resizing-sidebar .sidebar-splitter::after {
 
 .doc-body .text table {
   font-size: 13px;
+}
+
+/* The design's table rows are 32.5px tall: the 26px line with 3px above and
+   below it (#2393). */
+.doc-body .text th,
+.doc-body .text td {
+  padding: 3px 10px;
 }
 
 /* A generated page is sandboxed in a frame, so it scrolls inside the document

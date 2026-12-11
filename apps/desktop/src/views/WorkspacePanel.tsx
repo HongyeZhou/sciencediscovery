@@ -23,6 +23,8 @@ import { DOC_MIN_WIDTH, LIST_MIN_WIDTH, LIST_NUDGE_STEP, isListClosed, listWidth
 import { usePanelSplit } from "../app/use-panel-split.js";
 import { fileFolder, fileName } from "../app/paths.js";
 import { PANEL_MAX_WIDTH, PANEL_MIN_WIDTH, PANEL_NUDGE_STEP, PANEL_NUDGE_STRIDE } from "../app/panel-width.js";
+import { attachmentKind } from "../app/attachments.js";
+import { FileBadge } from "./FileBadge.js";
 import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from "../app/reading-anchor.js";
 import { documentKind } from "../app/preview-kind.js";
 import { sizeInUnit } from "../app/size-units.js";
@@ -266,10 +268,7 @@ function ArtifactList({
                   title={output.artifact.description ?? artifactPath(output)}
                   type="button"
                 >
-                  <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="15">
-                    <path d="M14 3.5H7.5A1.5 1.5 0 0 0 6 5v14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V7.5z" />
-                    <path d="M14 3.5V8h4" />
-                  </svg>
+                  <FileBadge kind={attachmentKind(artifactPath(output))} />
                   <span className="label">{name}</span>
                   {hint === "" ? null : (
                     <span className="label-meta" title={artifactPath(output)}>{hint}</span>
@@ -324,10 +323,7 @@ function TreeLevel({ actions, activePath, node }: {
           title={`${file.path} · ${formatWorkspaceSize(file.size)} · ${formatRelativeTime(file.modifiedAt)}`}
           type="button"
         >
-          <svg aria-hidden="true" fill="none" height="15" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.6" viewBox="0 0 24 24" width="15">
-            <path d="M14 3.5H7.5A1.5 1.5 0 0 0 6 5v14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V7.5z" />
-            <path d="M14 3.5V8h4" />
-          </svg>
+          <FileBadge kind={attachmentKind(file.path)} />
           <span className="label">{fileName(file.path)}</span>
         </button>
       ))}
