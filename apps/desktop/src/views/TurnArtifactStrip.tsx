@@ -47,6 +47,8 @@ import { memo } from "react";
 import type { ScientificArtifactKind } from "@sciencediscovery/schema";
 
 import type { FileKind } from "../app/turn-files.js";
+import { attachmentKind } from "../app/attachments.js";
+import { FileBadge } from "./FileBadge.js";
 
 import { formatBytes } from "../app/format-bytes.js";
 import type { TurnArtifact, TurnArtifacts } from "../app/turn-artifacts.js";
@@ -142,9 +144,10 @@ function Card({ onPreviewArtifact, row }: { onPreviewArtifact?: (row: TurnArtifa
       title={`${name} · ${meta}`}
       type="button"
     >
-      <span aria-hidden="true" className={`turn-artifact-icon is-${row.artifact.kind}`}>
-        <KindIcon kind={row.artifact.kind} />
-      </span>
+      {/* The file's mark in the colour of its type: the badge the attachment
+          cards and the panel's list use, so one file looks the same everywhere
+          (#2392). */}
+      <FileBadge kind={attachmentKind(fileName(row))} />
       <span className="turn-artifact-text">
         <span className="turn-artifact-name">{name}</span>
         <span className="turn-artifact-meta">

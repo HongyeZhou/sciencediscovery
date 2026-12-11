@@ -81,6 +81,14 @@ test("a card shows the file's name and size, and keeps the kind and version in i
   assert.ok(html.includes(`aria-label="分析过程记录.md · ${facts}"`), html.slice(0, 400));
 });
 
+test("a card carries the mark of its file's type (#2392)", () => {
+  const cards = strip([RECORD, SUMMARY]).match(/<li>[\s\S]*?<\/li>/gu) ?? [];
+  assert.equal(cards.length, 2);
+  // A green page for the Markdown record, a blue one for the text summary.
+  assert.match(cards[0]!, /class="file-badge"[^>]*><path d="[^"]+" fill="#00b68e"/u);
+  assert.match(cards[1]!, /class="file-badge"[^>]*><path d="[^"]+" fill="#08aaea"/u);
+});
+
 test("a sentence the model wrote when it declared the file still stands in for the size", () => {
   const html = strip([{ ...RECORD, artifact: { ...RECORD.artifact, description: "The analysis record, step by step." } }]);
 

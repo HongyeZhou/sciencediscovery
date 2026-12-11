@@ -71,12 +71,18 @@ test("an artifact card has the design's size and title (#2392)", () => {
   // A 40px tile with 20px above and below it, inside a 1px border: 83px.
   const card = declarations(sheet, ".turn-artifact");
   assert.equal(declaration(card, "padding"), "20px 16px");
-  const tile = declarations(sheet, ".turn-artifact-icon");
-  assert.equal(declaration(tile, "width"), "40px");
-  assert.equal(declaration(tile, "height"), "40px");
+  const badge = declarations(sheet, ".turn-artifact .file-badge");
+  assert.equal(declaration(badge, "width"), "40px");
+  assert.equal(declaration(badge, "height"), "40px");
   const name = declarations(sheet, ".turn-artifact-name");
   assert.equal(declaration(name, "font-size"), "14px");
   assert.equal(declaration(name, "font-weight"), "600");
+});
+
+test("the cards stand one per line (#2392)", () => {
+  const sheet = stylesheet("conversation.css");
+
+  assert.equal(declaration(declarations(sheet, ".turn-artifacts-list"), "grid-template-columns"), "minmax(0, 1fr)");
 });
 
 test("the chevron sits at the card's far edge (#2392)", () => {
