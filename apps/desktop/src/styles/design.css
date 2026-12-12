@@ -3449,9 +3449,7 @@ body.is-resizing-sidebar .sidebar-splitter::after {
 
 .panel-list-row {
   width: 100%;
-  /* The design's rows are 52px apart (#2393). */
-  min-height: 52px;
-  position: relative;
+  min-height: 36px;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3467,14 +3465,6 @@ body.is-resizing-sidebar .sidebar-splitter::after {
   height: 15px;
   flex: 0 0 15px;
   color: #777;
-}
-
-/* A file's mark in the colour of its type, the badge the attachment cards
-   use (#2393). */
-.panel-list-row .file-badge {
-  width: 18px;
-  height: 18px;
-  flex: 0 0 18px;
 }
 
 .panel-list-row .label {
@@ -3508,18 +3498,6 @@ body.is-resizing-sidebar .sidebar-splitter::after {
   color: #191919;
 }
 
-/* The selected row carries a dark bar on its left edge (#2393). */
-.panel-list-row.is-active::before {
-  content: "";
-  position: absolute;
-  top: 13px;
-  bottom: 13px;
-  left: 0;
-  width: 3px;
-  border-radius: 2px;
-  background: #191919;
-}
-
 .panel-list-row.is-folder {
   color: #191919;
   font-weight: 500;
@@ -3551,6 +3529,10 @@ body.is-resizing-sidebar .sidebar-splitter::after {
 
 .panel-output + .panel-output {
   margin-top: 14px;
+}
+
+.panel-output > .panel-list-row + .panel-list-row {
+  margin-top: 16px;
 }
 
 /* The heading names the Session the rows below belong to, so it carries the

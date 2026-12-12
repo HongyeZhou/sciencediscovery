@@ -18,7 +18,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 import { PANEL_MAX_WIDTH, PANEL_MIN_CHAT_WIDTH, PANEL_SHELL_RESERVE, clampPanelWidth } from "../src/app/panel-width.js";
-import { attachmentKind } from "../src/app/attachments.js";
 
 /** One of the shell's stylesheets, as the browser receives it. */
 function stylesheet(name: string): string {
@@ -77,17 +76,13 @@ test("the panel can take about 70% of a 1920px window, as the design does (#2393
   assert.ok(ceiling / 1920 > 0.69 && ceiling / 1920 < 0.70);
 });
 
-test("the artifact list's rows have the design's pitch, mark and selection (#2393)", () => {
+test("the artifact list keeps compact rows without an added selection bar (#2393)", () => {
   const design = stylesheet("design.css");
 
-  assert.equal(declaration(declarations(design, ".panel-list-row"), "min-height"), "52px");
-  assert.equal(declaration(declarations(design, ".panel-list-row .file-badge"), "flex"), "0 0 18px");
-  const bar = declarations(design, ".panel-list-row.is-active::before");
-  assert.equal(declaration(bar, "content"), '""');
-  assert.equal(declaration(bar, "width"), "3px");
-  assert.equal(declaration(bar, "left"), "0");
-  // A Markdown record and a text summary carry different colours.
-  assert.notEqual(attachmentKind("分析过程记录.md"), attachmentKind("分析结果摘要.txt"));
+  assert.equal(declaration(declarations(design, ".panel-list-row"), "min-height"), "36px");
+  assert.equal(declaration(declarations(design, ".panel-output > .panel-list-row + .panel-list-row"), "margin-top"), "16px");
+  assert.doesNotMatch(design, /\.panel-list-row\.is-active::before\s*\{/);
+  assert.equal(declaration(declarations(design, ".panel-list-row.is-active"), "background"), "#ededed");
 });
 
 test("the document's table rows are as short as the design's (#2393)", () => {
