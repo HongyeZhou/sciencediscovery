@@ -148,12 +148,10 @@ describe("the strip under a turn (#1252)", () => {
         <TurnArtifactStrip artifacts={turnArtifactsByRun(files, LINEAGE).get("run-1")} onPreviewArtifact={() => undefined} />,
       );
     });
-    // The badge the attachment cards and the panel's list use: a page in the
-    // colour of the file's type (#2392).
-    const badges = strip.root.findAll((node) => node.type === "svg" && node.props.className === "file-badge");
+    const badges = strip.root.findAll((node) => (node.type === "svg" || node.type === "img") && node.props.className === "file-badge");
     assert.equal(badges.length, 3);
-    // The page is the badge's first path; the second is its folded corner.
-    assert.deepEqual(badges.map((badge) => badge.findAllByType("path")[0]!.props.fill), ["#00b68e", "#d41dbc", "#00b68e"]);
+    assert.match(badges[0]!.props.src, /markdown-artifact\.svg$/u);
+    assert.deepEqual(badges.slice(1).map((badge) => badge.findAllByType("path")[0]!.props.fill), ["#d41dbc", "#00b68e"]);
     strip.unmount();
   });
 
