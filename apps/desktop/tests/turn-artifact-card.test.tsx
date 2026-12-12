@@ -85,8 +85,8 @@ test("a card carries the mark of its file's type (#2392)", () => {
   const cards = strip([RECORD, SUMMARY]).match(/<li>[\s\S]*?<\/li>/gu) ?? [];
   assert.equal(cards.length, 2);
   // A green page for the Markdown record, a blue one for the text summary.
-  assert.match(cards[0]!, /class="file-badge"[^>]*><path d="[^"]+" fill="#00b68e"/u);
-  assert.match(cards[1]!, /class="file-badge"[^>]*><path d="[^"]+" fill="#08aaea"/u);
+  assert.match(cards.find(card => card.includes("分析过程记录.md"))!, /class="file-badge"[^>]*><path d="[^"]+" fill="#00b68e"/u);
+  assert.match(cards.find(card => card.includes("分析结果摘要.txt"))!, /class="file-badge"[^>]*><path d="[^"]+" fill="#08aaea"/u);
 });
 
 test("a sentence the model wrote when it declared the file still stands in for the size", () => {
@@ -111,8 +111,8 @@ test("every card ends with a chevron, and the overflow card does not", () => {
   assert.doesNotMatch(door, /turn-artifact-chev/u, "the door reads as a door, not as a file");
 });
 
-test("the strip lists a turn's artifacts in the order they were declared (#2392)", () => {
+test("the strip preserves the existing kind order regardless of declaration order (#2392)", () => {
   const html = strip([SUMMARY, RECORD]);
 
-  assert.ok(html.indexOf("分析过程记录.md") < html.indexOf("分析结果摘要.txt"), "the Markdown record was declared first");
+  assert.ok(html.indexOf("分析结果摘要.txt") < html.indexOf("分析过程记录.md"), "the existing report-before-Markdown order is retained");
 });

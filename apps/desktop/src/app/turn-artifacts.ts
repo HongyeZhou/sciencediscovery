@@ -42,6 +42,20 @@ import type {
   Subagent,
 } from "@sciencediscovery/schema";
 
+/** Kinds that answer "what did this turn hand me", most useful first. */
+const KIND_ORDER: ScientificArtifactKind[] = [
+  "report",
+  "figure",
+  "dataset",
+  "structure",
+  "notebook",
+  "markdown",
+  "html",
+  "latex",
+  "json",
+  "other",
+];
+
 /**
  * Kinds that are usually intermediate plumbing — a JSON dump, an execution log —
  * rather than something the reader wants first. They are folded behind the
@@ -123,21 +137,9 @@ export function ownerRunId(
   return undefined;
 }
 
-/** Older declaration first, so the strip lists a turn's artifacts in the order
- *  the model declared them — the order its answer presents them in (#2392).
- *  Artifacts declared at the same instant keep the order the strip always had
- *  among equals: the newer version first, then the name. The id only settles
- *  two that also share a name. */
-function compareDeclared(a: TurnArtifact, b: TurnArtifact): number {
-  if (a.artifact.createdAt !== b.artifact.createdAt) {
-    return a.artifact.createdAt < b.artifact.createdAt ? -1 : 1;
-  }
-  if (a.version.version !== b.version.version) return b.version.version - a.version.version;
-  if (a.version.createdAt !== b.version.createdAt) return a.version.createdAt < b.version.createdAt ? 1 : -1;
-  const byName = a.artifact.name.localeCompare(b.artifact.name);
-  if (byName !== 0) return byName;
-  // Two artifacts can share a name; only then does the id settle the order.
-  return a.artifact.id < b.artifact.id ? -1 : a.artifact.id > b.artifact.id ? 1 : 0;
+function rank(kind: ScientificArtifactKind): number {
+  const index = KIND_ORDER.indexOf(kind);
+  return index === -1 ? KIND_ORDER.length : index;
 }
 
 /** Negative when `a` is the newer version: ordinal, then time, then id.
@@ -150,6 +152,16 @@ function compareVersion(a: ScientificArtifactVersion, b: ScientificArtifactVersi
   if (a.version !== b.version) return b.version - a.version;
   if (a.createdAt !== b.createdAt) return a.createdAt < b.createdAt ? 1 : -1;
   return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+}
+
+/** The same order without the id, so a tie reaches the name. */
+function compareRows(a: TurnArtifact, b: TurnArtifact): number {
+  if (a.version.version !== b.version.version) return b.version.version - a.version.version;
+  if (a.version.createdAt !== b.version.createdAt) return a.version.createdAt < b.version.createdAt ? 1 : -1;
+  const byName = a.artifact.name.localeCompare(b.artifact.name);
+  if (byName !== 0) return byName;
+  // Two artifacts can share a name; only then does the id settle the order.
+  return a.artifact.id < b.artifact.id ? -1 : a.artifact.id > b.artifact.id ? 1 : 0;
 }
 
 /** The artifacts of one run, ready to render. `limit` 0 disables the cap. */
@@ -174,7 +186,8 @@ function select(outputs: readonly SessionArtifactOutput[], limit: number): TurnA
     byArtifact.set(artifact.id, { artifact, updated: Boolean(version.baseVersionId), version });
   }
 
-  const rows = [...byArtifact.values()].sort(compareDeclared);
+  const rows = [...byArtifact.values()].sort((a, b) =>
+    rank(a.artifact.kind) - rank(b.artifact.kind) || compareRows(a, b));
 
   const important = rows.filter((row) => !FOLDED.has(row.artifact.kind));
   const folded = rows.filter((row) => FOLDED.has(row.artifact.kind));
