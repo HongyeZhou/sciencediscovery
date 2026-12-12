@@ -3531,10 +3531,6 @@ body.is-resizing-sidebar .sidebar-splitter::after {
   margin-top: 14px;
 }
 
-.panel-output > .panel-list-row + .panel-list-row {
-  margin-top: 16px;
-}
-
 /* The heading names the Session the rows below belong to, so it carries the
    weight of a section title rather than of a caption: the same 13px as a file
    name, in the darkest ink and semibold, which is what makes the group

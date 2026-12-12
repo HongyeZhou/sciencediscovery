@@ -80,7 +80,7 @@ test("the artifact list keeps compact rows without an added selection bar (#2393
   const design = stylesheet("design.css");
 
   assert.equal(declaration(declarations(design, ".panel-list-row"), "min-height"), "36px");
-  assert.equal(declaration(declarations(design, ".panel-output > .panel-list-row + .panel-list-row"), "margin-top"), "16px");
+  assert.doesNotMatch(design, /\.panel-output > \.panel-list-row \+ \.panel-list-row\s*\{/);
   assert.doesNotMatch(design, /\.panel-list-row\.is-active::before\s*\{/);
   assert.equal(declaration(declarations(design, ".panel-list-row.is-active"), "background"), "#ededed");
 });
