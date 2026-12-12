@@ -1091,16 +1091,18 @@ export const AssistantTurns = memo(function AssistantTurns({
       </div>
       <RunStatusLine aboveFiles={written} onPublishArtifact={onPublishArtifact} onRetry={onRetry} retryBlockedReason={retryBlockedReason} run={run} />
       {!live && shown === undefined && !showFinal && usage ? <div className="answer-tools">{usage}</div> : null}
-      {run.terminal ? (
-        <TurnArtifactStrip
-          artifacts={artifacts}
-          onPreviewArtifact={onPreviewArtifact}
-          onOpenArtifactPanel={onOpenArtifactPanel}
-        />
+      {(run.terminal && artifacts && artifacts.visible.length > 0) || (!live && reply !== undefined) ? (
+        <div className="turn-artifact-footer">
+          {run.terminal ? (
+            <TurnArtifactStrip
+              artifacts={artifacts}
+              onPreviewArtifact={onPreviewArtifact}
+              onOpenArtifactPanel={onOpenArtifactPanel}
+            />
+          ) : null}
+          {!live && reply !== undefined ? <AnswerTools content={reply} onBranch={onBranch} usage={usage} /> : null}
+        </div>
       ) : null}
-      {/* The reply's actions close the turn under the files it handed over,
-          as the design draws them (#2392). */}
-      {!live && reply !== undefined ? <AnswerTools content={reply} onBranch={onBranch} usage={usage} /> : null}
       <PendingCards asked={asked} context={tools} requests={pending} />
       <RefusedPermissionRow requests={refused} />
     </>

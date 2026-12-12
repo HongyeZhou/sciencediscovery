@@ -554,6 +554,21 @@
   margin: 4px 0 18px;
   min-width: 0;
 }
+
+.turn-artifact-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.turn-artifact-footer > .turn-artifacts {
+  margin-bottom: 0;
+}
+
+.turn-artifact-footer > .turn-artifacts + .answer-tools {
+  margin: 0;
+}
 .turn-artifacts-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
