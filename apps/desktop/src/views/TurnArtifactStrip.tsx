@@ -144,10 +144,9 @@ function Card({ onPreviewArtifact, row }: { onPreviewArtifact?: (row: TurnArtifa
       title={`${name} · ${meta}`}
       type="button"
     >
-      {/* The file's mark in the colour of its type: the badge the attachment
-          cards and the panel's list use, so one file looks the same everywhere
-          (#2392). */}
-      <FileBadge kind={attachmentKind(fileName(row))} />
+      {attachmentKind(fileName(row)) === "markdown" ? (
+        <img alt="" aria-hidden="true" className="file-badge" src={new URL("../assets/icons/markdown-artifact.svg", import.meta.url).href} />
+      ) : <FileBadge kind={attachmentKind(fileName(row))} />}
       <span className="turn-artifact-text">
         <span className="turn-artifact-name">{name}</span>
         <span className="turn-artifact-meta">

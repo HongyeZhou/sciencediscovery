@@ -84,8 +84,8 @@ test("a card shows the file's name and size, and keeps the kind and version in i
 test("a card carries the mark of its file's type (#2392)", () => {
   const cards = strip([RECORD, SUMMARY]).match(/<li>[\s\S]*?<\/li>/gu) ?? [];
   assert.equal(cards.length, 2);
-  // A green page for the Markdown record, a blue one for the text summary.
-  assert.match(cards.find(card => card.includes("分析过程记录.md"))!, /class="file-badge"[^>]*><path d="[^"]+" fill="#00b68e"/u);
+  // The supplied Markdown artwork and the existing blue text-file badge.
+  assert.match(cards.find(card => card.includes("分析过程记录.md"))!, /class="file-badge" src="[^"]*markdown-artifact\.svg"/u);
   assert.match(cards.find(card => card.includes("分析结果摘要.txt"))!, /class="file-badge"[^>]*><path d="[^"]+" fill="#08aaea"/u);
 });
 
