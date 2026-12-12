@@ -322,12 +322,27 @@ mirror: nothing runs there.
 | L1 | Every PR, including drafts, on open, update, reopen and ready for review: light static/catalog/document checks |
 | L2 / `pr` | Non-draft PR opened, updated, reopened or marked ready for review, after L1: hermetic UT/ST and Linux binary/Docker distribution gates; no E2E |
 | L3 / `merge` | Reviewed PR enters merge queue: rerun L1/UT/ST on group SHA, mocked E2E and basic real APIs; Linux binary, Windows desktop, macOS desktop and Docker jobs are skipped |
-| L4 / `daily` | Nightly at 16:00 UTC: L3 plus Linux binary, Windows desktop installer, macOS ARM64 DMG/ZIP and Docker distribution gates and all ten previously eligible nightly cases (17 real cases total) |
-| L5 / `release` | Version tag push, manual **Release** dispatch, or manual **CI** dispatch with `profile=release`. Runs L4 gates plus the active public BiomniBench-DA cases, with no historical baseline gate |
+| L4 / `daily` | Nightly at 00:00 UTC+8 or manual **Nightly** dispatch: L3 plus Linux external ST, Linux binary, Windows desktop installer, macOS ARM64 DMG/ZIP (signed and notarized on the scheduled night; ad-hoc unless the dispatch sets `sign-macos`) and Docker distribution gates and all ten previously eligible nightly cases (17 real cases total) |
+| L5 / `release` | Version tag push or manual **Release** dispatch. Runs L4 gates plus the active public BiomniBench-DA cases, with no historical baseline gate |
 | `package` | Manual Package workflow: L1 and builds for `linux-windows`, `macos`, or `all`; the `package-gate` check covers the selected builds |
 
-`nightly.yml`, `release.yml`, and `package.yml` reuse `ci.yml`. The stable required
-check for PRs and merge groups is `merge-gate`. Queue success merges automatically,
+`nightly.yml`, `release.yml`, and `package.yml` reuse `ci.yml`. Nightly and Release
+also require the three groups in `external-st.yml`. The stable required
+check for PRs and merge groups is `merge-gate`. `package.yml` and `nightly.yml` mirror their packaged binaries to
+gitcode.com through `publish-gitcode.yml`: a Package dispatch does it when it
+names `gitcode-repo` and `gitcode-tag`, a scheduled Nightly always does it, and a
+Nightly dispatch does it when `push-to-gitcode` is set — in every case only after
+the gate and the external ST both passed, and always into the `daily` release.
+Both can write one date's release and an upload replaces a same-name asset, so
+the release of a date holds whichever of the two published last: both write the
+plain `ScienceDiscovery-<date>-<platform>` names and no caller prefixes them.
+That is deliberate — the nightly is the daily build nobody had to ask for, and a
+Package dispatch is the hand-run that puts a fixed build in place of a night's
+bad one. A
+Nightly signs its macOS DMG on the schedule and on a dispatch that sets
+`sign-macos`; only an ad-hoc signed one publishes as `-mac-arm64-unsigned.dmg`,
+so the download table never shows an unsigned build under the signed name. Queue
+success merges automatically,
 without Environment approval or a final approval job.
 
 The `policy` job also enforces one content rule, and it is the only thing that
@@ -340,10 +355,12 @@ the version at all.
 
 Configure branch rules and scoped Environments as
 specified in [.ci/README.md](.ci/README.md#merge-queue-and-credentials-repository-setup).
-Both manual L5 entries record and report UT/ST coverage. A version tag
-push skips coverage, and a passing gate creates the draft Release and its
-assets. A person with write access reviews and publishes the draft from the
-Releases page.
+Manual **Release** dispatch runs the full L5 gate. Manual **CI** dispatch with
+`profile=release` runs the reusable L5 jobs and leaves the separate Linux
+external ST groups to the Release workflow. Both dispatches report UT/ST
+coverage from the reusable workflow. A passing version tag run creates the
+draft Release and its assets and skips coverage. A person with write access
+reviews and publishes the draft from the Releases page.
 
 Backend selection (`--backend jiuwenswarm|legacy`, or `CI_E2E_BACKEND`) is
 independent of tiers and case selection. Native real ST and adapter live UT
@@ -397,15 +414,18 @@ a reviewer nothing. A change pushed unexercised spends eleven minutes of CI and
 somebody's attention discovering what the local run would have said:
 
 ```bash
+export CI_RESULTS_DIR=.tmp/ci-results
 pnpm ci:l1
 pnpm ci:ut
 pnpm ci:st
 pnpm ci:e2e
+pnpm ci:summary
 ```
 
 `pnpm test:shared` is those four in one process, on the same plan. Either way,
-report the numbers each slice's `summary.json` gives — `planned`, `executed`,
-`passed` — not "tests pass".
+`pnpm ci:summary` prints the per-slice table the pull request body needs —
+`planned`, `executed`, `passed`, `failed`, `skipped` — so report those numbers,
+not "tests pass".
 
 Which tests a CI profile takes is stated once, as dimensions rather than as a
 selector string, in

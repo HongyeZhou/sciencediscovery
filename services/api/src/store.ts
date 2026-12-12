@@ -21,19 +21,21 @@ import { normalizeSpecialistRuntime } from "./specialist-runtime/config.js";
 import type { ConfigurationScope, ConfigurationValues as ScopedConfigurationValues } from "@sciencediscovery/schema";
 import { DEFAULT_MODEL_API_VARIANT, DEFAULT_MODEL_DISCOVERY, effectiveRunnerIds, isEvidenceSessionReadOnly, normalizePermissionDescription, specialistCapabilityAccess } from "@sciencediscovery/schema";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ExecutionBlocks } from "@sciencediscovery/governance";
+import { decideAutoApproval, ExecutionBlocks, type AutoApprovalPlatform } from "@sciencediscovery/governance";
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { appendFile, mkdir, open, readFile, readdir, realpath, rename, rm, stat, truncate, writeFile } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { createReadStream, realpathSync, statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { mergePluginSettings } from "@sciencediscovery/plugin-sdk";
 import { replaceFile } from "./atomic-file.js";
 import { readJsonArray } from "./transient-read.js";
 import { installedPlugins } from "./plugins/catalog.js";
+import { externalWorkspaceStatus, resolveExternalWorkspaceRoot, type ExternalWorkspaceStatus } from "./store/external-workspace.js";
 import { apiLog } from "./logging.js";
 import { PluginControl } from "./plugins/control.js";
-import { canonicalize, type AgentStateRef, VersionStore, RefStore, workspaceHeadName, withWorkspaceMutation, withWorkspaceAdmission, withWorkspaceRetirement, checkpointRetiredWorkspace } from "@sciencediscovery/cas";
-import { dirname, relative, resolve } from "node:path";
+import { canonicalize, markExternalWorkspaceRoot, resetExternalWorkspaceCoordination, unmarkExternalWorkspaceRoot, type AgentStateRef, VersionStore, RefStore, workspaceHeadName, withWorkspaceMutation, withWorkspaceAdmission, withWorkspaceRetirement, checkpointRetiredWorkspace } from "@sciencediscovery/cas";
+import { dirname, posix, relative, resolve, win32 } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { AgentNotifications } from "./agent-notifications.js";
 import { ShellExecutions } from "./shell-executions.js";
@@ -137,6 +139,7 @@ import type {
   RuntimeSettingsOverrides,
   RuntimeSettingsSource,
   Session,
+  SessionActiveRun,
   SessionDetail,
   SessionRun,
   SessionThinkingControls,
@@ -657,6 +660,24 @@ function normalizeArtifactVersionNumbers(
   return changed;
 }
 
+/** An unfinished run's priority when a Session has more than one. A parked
+ *  authorization is the most actionable state, so it wins over an executing
+ *  turn, which wins over a message still waiting in the queue. */
+const ACTIVE_SESSION_RUN_PRIORITY = { blocked: 3, running: 2, queued: 1 } as const;
+
+/** The single unfinished run a sidebar row should show, if the Session has one. */
+export function selectSessionActiveRun(runs: readonly SessionRun[]): SessionActiveRun | undefined {
+  let selected: SessionActiveRun | undefined;
+  for (const run of runs) {
+    if (run.status !== "blocked" && run.status !== "running" && run.status !== "queued") continue;
+    if (selected === undefined
+      || ACTIVE_SESSION_RUN_PRIORITY[run.status] > ACTIVE_SESSION_RUN_PRIORITY[selected.status]) {
+      selected = { id: run.id, status: run.status };
+    }
+  }
+  return selected;
+}
+
 export class SessionStoreHttpError extends Error {
   constructor(message: string, readonly statusCode: 400 | 404 | 409 | 503, readonly code?: string) {
     super(message);
@@ -702,6 +723,13 @@ export function artifactNameKey(name: string): string {
 
 export class SessionStore {
   private readonly researchRestoration = new AsyncLocalStorage<string>();
+  /** Every unfinished run per Session, maintained as runs are written. The
+   *  project listing selects one of them without opening a session-runs file per
+   *  row; the map is built once when the store loads and every run mutation
+   *  keeps it current. Several runs per Session are possible: a turn that is
+   *  executing can have more messages queued behind it. */
+  private activeRunIndex = new Map<string, Map<string, SessionActiveRun["status"]>>();
+  private activeRunIndexReady = false;
 
   /** Only the server's restoration service holds this capability. */
   withResearchRestoration<T>(operationId: string, restore: () => Promise<T>): Promise<T> {
@@ -812,6 +840,13 @@ export class SessionStore {
   private readonly initialNeo4jPassword?: string;
   /** Whether a data directory with no memory-graph settings yet starts with the graph on (see ServerConfig). */
   private readonly memoryGraphAvailable: boolean;
+  /**
+   * Base URL of the managed HUAWEI account credits gateway (`.../accounts/v1`).
+   * Its provider credential is the signed-in account's access token, which the
+   * client rotates; a per-model copy shadows that rotation, so managed models
+   * always read the provider's token.
+   */
+  private readonly managedCreditsBaseUrl?: string;
 
   constructor(
     dataDir: string,
@@ -819,12 +854,21 @@ export class SessionStore {
     initialQuotaSettings: SystemQuotaSettings = DEFAULT_SYSTEM_QUOTA_SETTINGS,
     initialNeo4jPassword?: string,
     memoryGraphAvailable = true,
+    accountsBaseUrl?: string,
   ) {
     this.dataDir = resolve(dataDir);
     this.initialTimeoutSettings = initialTimeoutSettings;
     this.initialQuotaSettings = initialQuotaSettings;
     this.initialNeo4jPassword = initialNeo4jPassword?.trim() || undefined;
     this.memoryGraphAvailable = memoryGraphAvailable;
+    const accounts = accountsBaseUrl?.trim().replace(/\/+$/, "");
+    this.managedCreditsBaseUrl = accounts ? `${accounts}/v1` : undefined;
+  }
+
+  /** True for the provider that stands for the signed-in HUAWEI account. */
+  private isManagedCreditsProvider(provider: ModelProvider | undefined): provider is ModelProvider {
+    if (!this.managedCreditsBaseUrl || !provider) return false;
+    return provider.baseUrl.trim().replace(/\/+$/, "") === this.managedCreditsBaseUrl;
   }
 
   get notifications(): AgentNotifications {
@@ -1289,18 +1333,47 @@ export class SessionStore {
     if (!hadBackendSetting && this.database!.prepare("SELECT 1 FROM memory_graph_secret WHERE id = 1").get()) {
       memoryGraphSettings.backend = "neo4j";
     }
-    const projects = (Array.isArray(saved.projects) ? saved.projects : []).map((project) => ({
-      ...project,
-      remoteRunnerHostIds: Array.isArray(project.remoteRunnerHostIds)
-        ? project.remoteRunnerHostIds.filter((id): id is string => typeof id === "string")
-        : [],
-      settingsOverrides: normalizeRuntimeSettings(project.settingsOverrides, modelIds, this.skillIds, false, this.connectorIds),
-    }));
+    const projects = (Array.isArray(saved.projects) ? saved.projects : []).map((project) => {
+      // Upgrade path: records written before external workspaces existed carry
+      // no `workspaceKind` at all. They are managed Projects and must keep the
+      // exact workspace they had; only a record that actually names an external
+      // root is treated as external. The field is written to the catalog only
+      // for an external Project: absence already means managed, and a research
+      // package embeds this record, so a redundant `"managed"` would change the
+      // package's bytes. Dropping a stored `"managed"` also cleans it up on the
+      // next save.
+      const { externalRoot: savedExternalRoot, workspaceKind: savedWorkspaceKind, ...rest } = project as typeof project & { externalRoot?: unknown };
+      const external = savedWorkspaceKind === "external"
+        && typeof savedExternalRoot === "string" && savedExternalRoot.trim() !== "";
+      return {
+        ...rest,
+        ...(external
+          ? { externalRoot: savedExternalRoot as string, workspaceKind: "external" as const }
+          : {}),
+        remoteRunnerHostIds: Array.isArray(rest.remoteRunnerHostIds)
+          ? rest.remoteRunnerHostIds.filter((id): id is string => typeof id === "string")
+          : [],
+        settingsOverrides: normalizeRuntimeSettings(rest.settingsOverrides, modelIds, this.skillIds, false, this.connectorIds),
+      };
+    });
+    // Keep the cross-process registry in step with the catalog: workspace
+    // versioning and coordination read it without opening the catalog.
+    // A missing, renamed or unmounted folder is a normal user action: it must
+    // not keep the catalog from loading. The registry is a best-effort cache for
+    // versioning/coordination; status and execution re-check the live folder.
+    await Promise.all(projects
+      .filter((project) => project.workspaceKind === "external" && project.externalRoot)
+      .map((project) => markExternalWorkspaceRoot(this.dataDir, project.externalRoot!).catch(() => undefined)));
     const migratedHierarchicalSettings = saved.globalSettings === undefined
       || JSON.stringify(globalSettings) !== JSON.stringify(saved.globalSettings)
       || JSON.stringify(projects) !== JSON.stringify(saved.projects ?? [])
       || !webConnectorMigrated;
     const environments = Array.isArray(saved.environments) ? saved.environments : [];
+    const defaultExternalEnvironmentId = typeof saved.defaultExternalEnvironmentId === "string"
+      && environments.some((environment) => environment.id === saved.defaultExternalEnvironmentId
+        && environment.kind === "external" && environment.status === "ready")
+      ? saved.defaultExternalEnvironmentId
+      : undefined;
     const savedEnvironmentRevisions = Array.isArray(saved.environmentRevisions) && saved.environmentRevisions.length
       ? saved.environmentRevisions
       : [defaultEnvironmentRevision(), defaultShellEnvironmentRevision()];
@@ -1464,7 +1537,8 @@ export class SessionStore {
         : [];
       const reviewMode = session.reviewMode === "manual" ? "manual" as const : "auto" as const;
       const settingsOverrides = isRecord(session.settingsOverrides)
-        ? normalizeRuntimeSettings(session.settingsOverrides, modelIds, this.skillIds, false, this.connectorIds)
+        ? normalizeRuntimeSettings(session.settingsOverrides, modelIds, this.skillIds, false, this.connectorIds,
+          { allowExternalEnvironment: true })
         : {
             enabledConnectorIds,
             ...(modelId && modelIds.has(modelId) ? { modelId } : {}),
@@ -1491,7 +1565,9 @@ export class SessionStore {
         approvalMode: savedApproval.approvalMode === "always_allow"
           || savedApproval.approvalMode === "never_ask"
           ? "always_allow" as const
-          : "ask_for_dangerous" as const,
+          : savedApproval.approvalMode === "auto"
+            ? "auto" as const
+            : "ask_for_dangerous" as const,
         autoApplyLowRiskConfiguration: session.autoApplyLowRiskConfiguration === true,
         ...(session.archivedAt ? { archivedAt: session.archivedAt } : {}),
         ...(session.researchSnapshot ? { researchSnapshot: structuredClone(session.researchSnapshot) } : {}),
@@ -1648,6 +1724,7 @@ export class SessionStore {
       environments,
       environmentRevisions,
       environmentSourceSettings,
+      ...(defaultExternalEnvironmentId ? { defaultExternalEnvironmentId } : {}),
       globalSettings,
       ideaTreeSettings,
       mcpProxyPolicies,
@@ -1746,6 +1823,7 @@ export class SessionStore {
       await this.saveCatalog();
     }
     await this.recoverTrashOperations();
+    await this.rebuildActiveRunIndex();
     this.loaded = true;
   }
 
@@ -2091,44 +2169,46 @@ export class SessionStore {
     }
   }
 
-  private async saveCatalogWithAuthorizations(authorizations: PermissionAuthorization[]): Promise<void> {
-    const records = structuredClone(authorizations);
-    this.saveQueue = this.saveQueue.then(() => {
-      if (!this.database) throw new Error("Catalog database is not initialized");
-      this.database.exec("BEGIN IMMEDIATE");
+  private async saveCatalogWithAuthorizations<T extends { authorizations: PermissionAuthorization[] }>(mutation: () => T): Promise<T> {
+    let result!: T;
+    this.saveQueue = this.saveQueue.catch(() => {}).then(() => {
+      const database = this.database;
+      if (!database) throw new Error("Catalog database is not initialized");
+      // Permission decisions update catalog state and authorization rows as one
+      // synchronous queued operation. Roll back memory too if SQLite refuses it.
+      const previous = this.snapshotCatalogForRollback();
       try {
-        this.database.prepare(
+        result = mutation();
+        const records = structuredClone(result.authorizations);
+        database.exec("BEGIN IMMEDIATE");
+        database.prepare(
           "INSERT INTO catalog_state (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
         ).run(JSON.stringify(this.persistedCatalog()));
-        const insert = this.database.prepare(`
+        const insert = database.prepare(`
           INSERT INTO permission_authorizations
             (id, session_id, project_id, execution_id, created_at, record_json)
           VALUES (?, ?, ?, ?, ?, ?)
         `);
         for (const authorization of records) {
-          insert.run(
-            authorization.id,
-            authorization.sessionId,
-            authorization.projectId,
-            authorization.executionId ?? null,
-            authorization.createdAt,
-            JSON.stringify(authorization),
-          );
+          insert.run(authorization.id, authorization.sessionId, authorization.projectId,
+            authorization.executionId ?? null, authorization.createdAt, JSON.stringify(authorization));
         }
-        this.flushSideTables(this.database);
-        this.database.exec("COMMIT");
+        this.flushSideTables(database);
+        database.exec("COMMIT");
         this.clearPendingSideTables();
       } catch (error) {
-        this.database.exec("ROLLBACK");
+        if (database.isTransaction) database.exec("ROLLBACK");
+        this.restoreCatalog(previous);
         throw error;
       }
     });
     await this.saveQueue;
+    return result;
   }
 
   private async appendPermissionAuthorizations(authorizations: PermissionAuthorization[]): Promise<void> {
     const records = structuredClone(authorizations);
-    this.saveQueue = this.saveQueue.then(() => {
+    this.saveQueue = this.saveQueue.catch(() => {}).then(() => {
       if (!this.database) throw new Error("Catalog database is not initialized");
       const insert = this.database.prepare(`
         INSERT INTO permission_authorizations
@@ -2296,11 +2376,17 @@ export class SessionStore {
   private async deletionWorkspaceRoots(scopes: string[]): Promise<string[]> {
     const roots: string[] = [];
     for (const session of this.catalog.sessions) {
+      // An external Project's workspace is the user's own folder. It is never
+      // staged, checkpointed or reclaimed here, whatever the deletion scope is:
+      // removing a Project removes records, never the files the user chose.
+      // Its subagent workspaces still live in the data directory and must be
+      // retired like any other Session's.
+      const external = this.getProject(session.projectId)?.workspaceKind === "external";
       const root = this.workspacePath(session.id);
-      if (!scopes.some((scope) => root.startsWith(`${scope}/`) || root === scope)) continue;
-      if (await this.pathExists(root)) roots.push(root);
-      const children = resolve(root, "..", "agent-workspaces");
-      if (await this.pathExists(children)) {
+      const inScope = (path: string): boolean => scopes.some((scope) => path.startsWith(`${scope}/`) || path === scope);
+      if (!external && inScope(root) && await this.pathExists(root)) roots.push(root);
+      const children = resolve(this.sessionDataDir(session), "agent-workspaces");
+      if (inScope(children) && await this.pathExists(children)) {
         for (const child of await readdir(children, { withFileTypes: true })) {
           if (child.isDirectory()) roots.push(resolve(children, child.name));
         }
@@ -2636,6 +2722,7 @@ export class SessionStore {
         else if (field === "enabledSkillLibraries") effective.enabledSkillLibraries = structuredClone(value) as EffectiveRuntimeSettings["enabledSkillLibraries"];
         else if (field === "enabledSkillIds") effective.enabledSkillIds = [...value as string[]];
         else if (field === "defaultApprovalMode") effective.defaultApprovalMode = value as Session["approvalMode"];
+        else if (field === "externalEnvironmentId") effective.externalEnvironmentId = value as string | null;
         else if (field === "semanticReviewEnabled") effective.semanticReviewEnabled = value as boolean;
         else if (field === "skillSelectionMode") effective.skillSelectionMode = value as SkillSelectionMode;
         else if (field === "ideaTreeOverride") effective.ideaTreeOverride = { ...effective.ideaTreeOverride, ...value as IdeaTreeSettingsOverride };
@@ -3146,6 +3233,25 @@ export class SessionStore {
     return structuredClone(this.catalog.environmentSourceSettings);
   }
 
+  getDefaultExternalEnvironmentId(): string | undefined {
+    return this.catalog.defaultExternalEnvironmentId;
+  }
+
+  async setDefaultExternalEnvironmentId(environmentId: string | undefined): Promise<string | undefined> {
+    if (environmentId) {
+      const environment = this.catalog.environments.find((candidate) => candidate.id === environmentId);
+      if (!environment || environment.kind !== "external") {
+        throw new Error("Default environment must be an external environment");
+      }
+      if (environment.status !== undefined && environment.status !== "ready") {
+        throw new Error(`Environment ${environmentId} is ${environment.status}`);
+      }
+    }
+    this.catalog.defaultExternalEnvironmentId = environmentId;
+    await this.saveCatalog();
+    return environmentId;
+  }
+
   async updateEnvironmentSourceSettings(
     input: UpdateEnvironmentSourceSettingsRequest,
   ): Promise<EnvironmentSourceSettings> {
@@ -3310,6 +3416,15 @@ export class SessionStore {
   resolveProxy(policy?: ProxyPolicy): ResolvedProxy {
     const resolved = resolveProxyPolicy(policy, this.proxyRegistryView());
     return this.catalog.proxyNoProxy !== undefined ? { ...resolved, noProxy: this.catalog.proxyNoProxy } : resolved;
+  }
+
+  /** An outbound request can be the first consumer of the saved proxy after startup. */
+  async resolveDefaultProxy(): Promise<ResolvedProxy> {
+    const policy = this.catalog.proxyDefaultPolicy;
+    if (policy.startsWith("proxy:") && this.getProxyServer(policy.slice("proxy:".length))?.kind === "custom_url") {
+      await this.ensureSecretKey();
+    }
+    return this.resolveProxy("inherit");
   }
 
   /**
@@ -3878,7 +3993,7 @@ export class SessionStore {
     if (!record) return this.ensureConnectorContinuationRun(input); // historical protocol only
     if (!record.view.runId || !configurationDecisionReady(record)) return undefined;
     const runId = record.view.runId;
-    return this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(input.sessionId), runs => {
+    const resumed = await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(input.sessionId), runs => {
       const current = nativeConfigurationChoiceRecord(this, input.sessionId, input.requestId);
       const source = runs.find(run => run.id === runId);
       if (!current || !configurationDecisionReady(current) || current.view.runId !== runId
@@ -3896,6 +4011,10 @@ export class SessionStore {
       source.configurationNoticeMessageId = `configuration:${input.requestId}`;
       return structuredClone(source);
     });
+    // This native path writes the run array directly, so it has to feed the
+    // index itself: blocked → queued is a live status change the sidebar reads.
+    this.indexActiveRun(input.sessionId, resumed);
+    return resumed;
   }
 
   /** The request ID gives the continuation a stable identity across retries and restarts. */
@@ -3938,6 +4057,7 @@ export class SessionStore {
           [...new Set([...source.settingsSnapshot.enabledConnectorIds, proposal.connectorId])];
         return structuredClone(source);
       });
+      this.indexActiveRun(input.sessionId, resumed);
       if (proposal.continuationRunId !== resumed.id && this.database) {
         proposal.continuationRunId = resumed.id;
         proposal.updatedAt = new Date().toISOString();
@@ -3992,6 +4112,7 @@ export class SessionStore {
       runs.push(next);
       return structuredClone(next);
     });
+    this.indexActiveRun(input.sessionId, run);
     if (proposal.continuationRunId !== run.id && this.database) {
       proposal.continuationRunId = run.id;
       proposal.updatedAt = new Date().toISOString();
@@ -4002,9 +4123,22 @@ export class SessionStore {
   }
 
   private replaceRuntimeOverridesSync(scope: ConfigurationScope, value: unknown): void {
-    const normalized = scope.kind === "session"
-      ? this.normalizeSessionOverrides(value, this.assertSessionWritable(scope.id).settingsOverrides)
-      : this.normalizeSettings(value);
+    let normalized: RuntimeSettingsOverrides;
+    if (scope.kind === "session") {
+      // The generic settings route and the plugin bridge are not the
+      // environment switch: preserve the stored pin instead of accepting an
+      // arbitrary id without catalog validation or a kernel teardown.
+      const session = this.assertSessionWritable(scope.id);
+      const incoming = isRecord(value) ? { ...value } : value;
+      if (isRecord(incoming)) {
+        delete incoming.externalEnvironmentId;
+        const pinned = session.settingsOverrides.externalEnvironmentId;
+        if (pinned === null || typeof pinned === "string") incoming.externalEnvironmentId = pinned;
+      }
+      normalized = this.normalizeSessionOverrides(incoming, session.settingsOverrides);
+    } else {
+      normalized = this.normalizeSettings(value);
+    }
     if (scope.kind === "global") {
       this.catalog.globalSettings = withoutIdeaTreeOverride(withoutSkillSelection(normalized));
       this.syncSessionCompatibilityForProject();
@@ -4116,8 +4250,14 @@ export class SessionStore {
   }
 
   /** Keep an existing unavailable choice while validating every new field value. */
+  /** Session settings are the only layer that may carry an environment pin. */
+  private normalizeSessionSettings(value: unknown): RuntimeSettingsOverrides {
+    return normalizeRuntimeSettings(value, new Set(this.catalog.models.map((model) => model.id)),
+      this.skillIds, true, this.connectorIds, { allowExternalEnvironment: true });
+  }
+
   private normalizeSessionOverrides(value: unknown, previous: RuntimeSettingsOverrides): RuntimeSettingsOverrides {
-    if (!isRecord(value)) return this.normalizeSettings(value);
+    if (!isRecord(value)) return this.normalizeSessionSettings(value);
     const input = { ...value };
     const unavailable: RuntimeSettingsOverrides = {};
     for (const field of ["modelId", "reviewModelId"] as const) {
@@ -4127,7 +4267,7 @@ export class SessionStore {
         delete input[field];
       }
     }
-    return { ...this.normalizeSettings(input), ...unavailable };
+    return { ...this.normalizeSessionSettings(input), ...unavailable };
   }
 
   async replaceSessionSettings(sessionId: string, value: unknown, assertCurrent?: () => void): Promise<RuntimeSettingsDetails> {
@@ -4137,6 +4277,31 @@ export class SessionStore {
       this.replaceRuntimeOverridesSync({ kind: "session", id: sessionId }, value);
       await this.saveCatalog();
       this.pluginControl?.changed(session.projectId, sessionId);
+      return this.getSessionSettings(sessionId);
+    });
+  }
+
+  async setSessionEnvironment(
+    sessionId: string,
+    selection: import("@sciencediscovery/schema").SessionEnvironmentSelection,
+  ): Promise<RuntimeSettingsDetails> {
+    return this.withSettingsMutation(async () => {
+      const session = this.assertSessionWritable(sessionId);
+      if (selection.mode === "external") {
+        const environment = this.catalog.environments.find((candidate) => candidate.id === selection.environmentId);
+        if (!environment || environment.kind !== "external") throw new Error("Selected environment is not an external environment");
+        if (environment.status !== undefined && environment.status !== "ready") throw new Error(`Environment ${environment.id} is ${environment.status}`);
+      }
+      const input: RuntimeSettingsOverrides = { ...session.settingsOverrides };
+      if (selection.mode === "inherit") delete input.externalEnvironmentId;
+      else input.externalEnvironmentId = selection.mode === "managed" ? null : selection.environmentId;
+      const normalized = this.normalizeSessionOverrides(input, session.settingsOverrides);
+      if (normalized.externalEnvironmentId === session.settingsOverrides.externalEnvironmentId) {
+        return this.getSessionSettings(sessionId);
+      }
+      session.settingsOverrides = normalized;
+      session.updatedAt = new Date().toISOString();
+      await this.saveCatalog();
       return this.getSessionSettings(sessionId);
     });
   }
@@ -4194,7 +4359,10 @@ export class SessionStore {
         hasApiToken: Boolean(apiToken), proxyPolicy: "inherit", createdAt: now, updatedAt: now };
       const first = this.catalog.models.length === 0;
       if (apiToken) {
-        if (existingProvider) this.setModelApiToken(profile.id, apiToken);
+        // A managed credits provider's credential is the rotating account
+        // token; a model-level copy would stop following the rotation.
+        if (this.isManagedCreditsProvider(existingProvider)) this.applyProviderCredentialSync(provider, apiToken);
+        else if (existingProvider) this.setModelApiToken(profile.id, apiToken);
         else this.setProviderApiToken(provider.id, apiToken);
       }
       if (!existingProvider) this.catalog.providers.push(provider);
@@ -4209,6 +4377,13 @@ export class SessionStore {
     } else if (capabilityId === "model.repair_credential") {
       const profile = this.getModel(String(values.modelId));
       if (!profile || !apiToken) throw new Error("Model and replacement credential are required");
+      const provider = this.getProvider(profile.providerId);
+      if (this.isManagedCreditsProvider(provider)) {
+        // The account token is the provider's credential and is rotated by the
+        // client; writing it on the profile would shadow that rotation.
+        this.applyProviderCredentialSync(provider, apiToken);
+        return { modelId: profile.id };
+      }
       // An isolated profile override avoids modifying a shared provider's other models.
       this.setModelApiToken(profile.id, apiToken);
       profile.hasApiToken = true;
@@ -4232,13 +4407,25 @@ export class SessionStore {
     return this.catalog.models.find((model) => model.id === modelId);
   }
 
+  /** True when this model authenticates with the signed-in account's rotating
+   *  access token, so waiting for the client to write a renewal is worthwhile. */
+  isManagedCreditsModel(modelId?: string): boolean {
+    const providerId = modelId ? this.getModel(modelId)?.providerId : undefined;
+    return this.isManagedCreditsProvider(providerId ? this.getProvider(providerId) : undefined);
+  }
+
   getModelApiToken(modelId?: string): string | undefined {
     if (!modelId || !this.database) return undefined;
+    const providerId = this.getModel(modelId)?.providerId;
+    const provider = providerId ? this.getProvider(providerId) : undefined;
+    // The managed credits provider's token is the account's short-lived
+    // access token. A per-model copy would never follow the client's rotation
+    // and would fail with 401 forever, so the provider is authoritative.
+    if (this.isManagedCreditsProvider(provider)) return this.getProviderApiToken(provider.id);
     const row = this.database.prepare("SELECT encrypted_token FROM model_secrets WHERE model_id = ?").get(modelId) as { encrypted_token: string } | undefined;
     if (row) return this.decryptModelApiToken(modelId, row.encrypted_token);
     // Provider-backed profiles without a token of their own use the
     // provider's shared token.
-    const providerId = this.getModel(modelId)?.providerId;
     return providerId ? this.getProviderApiToken(providerId) : undefined;
   }
 
@@ -4356,11 +4543,19 @@ export class SessionStore {
       profile.proxyPolicy = proxyPolicy;
     }
     if (input.apiToken === null) {
-      this.setModelApiToken(modelId, undefined);
+      // A managed credits model has no per-model credential to remove; its
+      // provider credential belongs to the signed-in account.
+      if (!this.isManagedCreditsProvider(provider)) this.setModelApiToken(modelId, undefined);
       profile.hasApiToken = provider?.hasApiToken === true;
     } else if (input.apiToken !== undefined) {
-      this.setModelApiToken(modelId, apiToken);
-      profile.hasApiToken = true;
+      if (this.isManagedCreditsProvider(provider)) {
+        // The account token rotates; keep the only writable copy at the
+        // provider so every model of it follows the rotation.
+        this.applyProviderCredentialSync(provider, apiToken);
+      } else {
+        this.setModelApiToken(modelId, apiToken);
+        profile.hasApiToken = true;
+      }
     }
     await this.saveCatalog();
     return profile;
@@ -4560,8 +4755,13 @@ export class SessionStore {
     this.setProviderApiToken(provider.id, apiToken);
     provider.hasApiToken = Boolean(apiToken);
     provider.updatedAt = new Date().toISOString();
+    // A managed credits provider's rotation is the only credential write that
+    // can succeed: a model-level copy would keep the previous account token.
+    // Remove any copy left by an older repair/connect flow.
+    const managed: boolean = this.isManagedCreditsProvider(provider as ModelProvider | undefined);
     for (const profile of this.catalog.models) if (profile.providerId === provider.id) {
-      profile.hasApiToken = this.profileHasOwnToken(profile.id) || provider.hasApiToken;
+      if (managed) this.setModelApiToken(profile.id, undefined);
+      profile.hasApiToken = managed ? provider.hasApiToken : (this.profileHasOwnToken(profile.id) || provider.hasApiToken);
       profile.updatedAt = provider.updatedAt;
     }
   }
@@ -4734,13 +4934,25 @@ export class SessionStore {
     remoteRunnerHostIds?: string[],
     runnerIds?: string[],
     description?: string,
+    externalRoot?: string,
   ): Promise<Project> {
+    // An external folder is validated here, not by the caller: the renderer
+    // only supplies a candidate from the native dialog, and a direct API call
+    // must meet the same rules.
+    const resolvedExternalRoot = externalRoot === undefined
+      ? undefined
+      : await resolveExternalWorkspaceRoot(externalRoot, this.dataDir);
+    if (resolvedExternalRoot && runnerIds?.some((id) => id !== "local")) {
+      throw new SessionStoreHttpError("An external workspace Project can only run on the local Runner", 400);
+    }
+    if (resolvedExternalRoot) await markExternalWorkspaceRoot(this.dataDir, resolvedExternalRoot);
     // Two Projects with one name are two rows the sidebar cannot tell apart,
     // and the user's only handle on a Project is the word they typed. The
     // queue is the same one settings writes use, so two creates racing on the
     // same name cannot both pass the check.
     return this.withSettingsMutation(async () => {
-      const project = this.buildProject(name, input, remoteRunnerHostIds, runnerIds, description);
+      const project = this.buildProject(name, input, remoteRunnerHostIds, runnerIds, description,
+        undefined, resolvedExternalRoot === undefined ? undefined : { externalRoot: resolvedExternalRoot });
       this.assertProjectNameFree(project.name);
       this.catalog.projects.push(project);
       await this.saveCatalog();
@@ -4804,24 +5016,30 @@ export class SessionStore {
     runnerIds?: string[],
     description?: string,
     kind?: Project["kind"],
+    external?: { externalRoot: string },
   ): Project {
     const settingsOverrides = withoutIdeaTreeOverride(this.normalizeSettings(withDefaultProjectSkillSettings(input)));
     const legacyHosts = runnerIds === undefined && remoteRunnerHostIds !== undefined
       ? this.validateProjectRemoteRunnerHosts(remoteRunnerHostIds) : undefined;
     // Omission follows the live catalog; an explicitly supplied empty legacy list keeps local only.
-    const allowedRunners = runnerIds !== undefined ? this.validateRunnerIds(runnerIds)
+    // An external root is a host path of this machine, so such a Project is
+    // pinned to the local Runner instead of inheriting every registered one.
+    const allowedRunners = external ? ["local"]
+      : runnerIds !== undefined ? this.validateRunnerIds(runnerIds)
       : legacyHosts?.length === 0 ? ["local"] : undefined;
-    const allowedHosts = allowedRunners?.filter(id => id !== "local") ?? legacyHosts ?? [];
+    const allowedHosts = external ? [] : allowedRunners?.filter(id => id !== "local") ?? legacyHosts ?? [];
     const trimmedDescription = normalizeProjectDescription(description);
     return {
       createdAt: new Date().toISOString(),
       ...(trimmedDescription ? { description: trimmedDescription } : {}),
+      ...(external ? { externalRoot: external.externalRoot } : {}),
       id: randomUUID(),
       ...(kind ? { kind } : {}),
       name: cleanLabel(name, "Untitled project"),
       remoteRunnerHostIds: allowedHosts,
       ...(allowedRunners ? { runnerIds: allowedRunners } : {}),
       settingsOverrides,
+      ...(external ? { workspaceKind: "external" as const } : {}),
     };
   }
 
@@ -4994,6 +5212,78 @@ export class SessionStore {
     return this.catalog.projects.find((project) => project.id === projectId);
   }
 
+  /** Fail with a sentence a person can act on when an external folder is gone.
+   *  It never recreates the directory: that would hide a moved folder behind a
+   *  fresh empty workspace. */
+  async assertExternalWorkspaceReady(project: Project): Promise<void> {
+    if (project.workspaceKind !== "external") return;
+    const status = await externalWorkspaceStatus(project.externalRoot, this.dataDir);
+    if (status.exists && status.writable) return;
+    const reason = status.reason ?? `The external folder for ${project.name} is unavailable`;
+    throw new SessionStoreHttpError(`${reason}. Choose the folder again for this Project.`, 409, "EXTERNAL_WORKSPACE_MISSING");
+  }
+
+  /** Where the Project's workspace is, and whether it is usable right now. */
+  async projectWorkspaceStatus(projectId: string): Promise<{
+    workspaceKind: "managed" | "external";
+  } & ExternalWorkspaceStatus> {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error("Project not found");
+    if (project.workspaceKind !== "external") {
+      return { exists: true, workspaceKind: "managed", writable: true };
+    }
+    return { workspaceKind: "external", ...(await externalWorkspaceStatus(project.externalRoot, this.dataDir)) };
+  }
+
+  /** A Project may not change its workspace folder while a run is bound to it. */
+  async assertProjectWorkspaceChangeAllowed(projectId: string): Promise<void> {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error("Project not found");
+    for (const session of this.listSessions(projectId, "all")) {
+      const active = (await this.listSessionRuns(session.id))
+        .some((run) => run.status === "queued" || run.status === "running" || run.status === "blocked");
+      if (active) {
+        throw new SessionStoreHttpError(
+          `Project ${project.name} is running. Wait for its runs to finish or stop them before choosing another folder.`,
+          409,
+          "PROJECT_BUSY",
+        );
+      }
+    }
+  }
+
+  /** Point an external Project at another folder. The workspace kind is never
+   *  changed here: a managed Project keeps its data-directory workspace. */
+  async updateProjectExternalRoot(projectId: string, externalRoot: unknown): Promise<Project> {
+    const project = this.getProject(projectId);
+    if (!project) throw new Error("Project not found");
+    if (project.kind === INBOX_PROJECT_KIND) {
+      throw new SessionStoreHttpError("The recent-sessions Project cannot be re-pointed", 409);
+    }
+    if (project.workspaceKind !== "external") {
+      throw new SessionStoreHttpError("Only an external Project's folder can be reassigned", 409);
+    }
+    const resolved = await resolveExternalWorkspaceRoot(externalRoot, this.dataDir);
+    const holder = this.catalog.projects.find((candidate) => candidate.id !== projectId
+      && candidate.workspaceKind === "external" && candidate.externalRoot === resolved);
+    if (holder) {
+      throw new SessionStoreHttpError(`The folder is already the workspace of Project ${holder.name}`, 409);
+    }
+    await this.assertProjectWorkspaceChangeAllowed(projectId);
+    const previousRoot = project.externalRoot;
+    await markExternalWorkspaceRoot(this.dataDir, resolved);
+    // A newly assigned folder starts without coordination state from an older
+    // use of the same path; the caller has already checked no other Project
+    // holds it.
+    await resetExternalWorkspaceCoordination(this.dataDir, resolved);
+    return this.withSettingsMutation(async () => {
+      project.externalRoot = resolved;
+      await this.saveCatalog();
+      if (previousRoot && previousRoot !== resolved) await unmarkExternalWorkspaceRoot(this.dataDir, previousRoot).catch(() => undefined);
+      return project;
+    });
+  }
+
   listSessions(projectId: string, state: SessionListState = "active"): Session[] {
     return this.catalog.sessions
       .filter((session) => session.projectId === projectId
@@ -5007,7 +5297,7 @@ export class SessionStore {
     title: string,
     input: RuntimeSettingsOverrides | string = {},
     governance: {
-      approvalMode?: "always_allow" | "ask_for_dangerous";
+      approvalMode?: "always_allow" | "ask_for_dangerous" | "auto";
       autoApplyLowRiskConfiguration?: boolean;
       reviewCriteria?: string[];
       reviewMode?: "auto" | "manual";
@@ -5074,6 +5364,17 @@ export class SessionStore {
     const runnerIds = governance.runnerIds === undefined ? undefined : this.validateRunnerIds(governance.runnerIds);
     const remoteRunnerHostIds = runnerIds ? runnerIds.filter((id) => id !== "local")
       : governance.remoteRunnerHostIds === undefined ? undefined : this.validateSessionRemoteRunnerHosts(projectId, governance.remoteRunnerHostIds);
+    if (project.workspaceKind === "external") {
+      // A Session cannot leave the local machine for an external Project, and
+      // an explicit remote selection must say so rather than dispatch a run
+      // that would look for the user's folder on another host.
+      if ((runnerIds && runnerIds.some((id) => id !== "local")) || remoteRunnerHostIds?.length) {
+        throw new SessionStoreHttpError("An external workspace Session can only run on the local Runner", 409);
+      }
+      // The folder is the workspace: creating a Session must not look like it
+      // succeeded and then silently rebuild an empty one elsewhere.
+      await this.assertExternalWorkspaceReady(project);
+    }
     if (options.restorationSessionId && !this.researchRestoration.getStore()) throw new Error("Restoration capability required");
     const sessionId = options.restorationSessionId ?? randomUUID();
     if (this.getSession(sessionId)) throw new Error("Duplicate session id");
@@ -5108,8 +5409,8 @@ export class SessionStore {
       title: cleanLabel(title, UNTITLED_SESSION_TITLE),
       updatedAt: now,
     };
-    return withWorkspaceAdmission(new VersionStore(this.dataDir),
-      resolve(this.dataDir, "projects", projectId, "sessions", session.id, "workspace"), async () => {
+    const sessionDataDir = resolve(this.dataDir, "projects", projectId, "sessions", session.id);
+    return withWorkspaceAdmission(new VersionStore(this.dataDir), sessionDataDir, async () => {
     await mkdir(resolve(this.dataDir, "messages"), { recursive: true });
     await this.writeArray(this.messagesPath(session.id), []);
     await mkdir(resolve(this.dataDir, "session-runs"), { recursive: true });
@@ -5117,7 +5418,12 @@ export class SessionStore {
     // directory has to be visible to whenWritesSettle, and "[]\n" is exactly
     // what writeArray produces for an empty array.
     await this.writeArray(this.sessionRunsPath(session.id), []);
-    await mkdir(resolve(this.dataDir, "projects", projectId, "sessions", session.id, "workspace"), { recursive: true });
+    this.activeRunIndex.delete(session.id);
+    await mkdir(sessionDataDir, { recursive: true });
+    // An external Project's Session workspace is the user's folder, which is
+    // never created, copied or re-pointed here; a managed one keeps its own
+    // directory exactly as before.
+    if (project.workspaceKind !== "external") await mkdir(resolve(sessionDataDir, "workspace"), { recursive: true });
     this.catalog.permissionEpochs.push(permissionEpoch);
     this.catalog.sessions.push(session);
     await this.saveCatalog();
@@ -6066,11 +6372,11 @@ export class SessionStore {
    * reloads. No-op when the message is gone or already carries references. */
   async updateMessageReferences(sessionId: string, messageId: string, references: ComposerReference[]): Promise<void> {
     if (!references.length) return;
-    const messages = await this.readMessages(sessionId);
-    const message = messages.find((candidate) => candidate.id === messageId);
-    if (!message || message.references?.length) return;
-    message.references = structuredClone(references);
-    await this.writeArray(this.messagesPath(sessionId), messages);
+    await this.mutateArray<ChatMessage, void>(this.messagesPath(sessionId), messages => {
+      const message = messages.find((candidate) => candidate.id === messageId);
+      if (!message || message.references?.length) return;
+      message.references = structuredClone(references);
+    });
   }
 
   /**
@@ -6731,15 +7037,20 @@ export class SessionStore {
     await this.ensureSecretKey();
     if (!this.secretKey) return;
     for (const row of rows) {
+      let token: string;
       try {
-        const token = decryptSecretValue(this.secretKey, `remote-host:${row.host_id}`, row.encrypted_token);
-        this.setRemoteHostSecret(row.host_id, "token", token);
+        token = decryptSecretValue(this.secretKey, `remote-host:${row.host_id}`, row.encrypted_token);
       } catch {
         // An unreadable row cannot be used anyway; dropping it lets the user
         // re-enter the token instead of failing every later host read.
+        this.database.prepare("DELETE FROM remote_host_secrets WHERE host_id = ?").run(row.host_id);
+        continue;
       }
+      // Storage faults must propagate before deleting the recoverable old row.
+      // Retrying an interrupted migration upserts the same new credential.
+      this.setRemoteHostSecret(row.host_id, "token", token);
+      this.database.prepare("DELETE FROM remote_host_secrets WHERE host_id = ?").run(row.host_id);
     }
-    this.database.exec("DELETE FROM remote_host_secrets");
   }
 
   private setRemoteHostSecret(hostId: string, kind: RemoteHostSecretKind, value: string | null): void {
@@ -7041,6 +7352,7 @@ export class SessionStore {
     this.database?.prepare("DELETE FROM specialist_runtime_secrets WHERE session_id IN (?, ?, ?)").run(session.id, `claude-code:${session.id}`, `acp:${session.id}`);
     this.database?.prepare("DELETE FROM connector_configuration_requests WHERE session_id = ?").run(session.id);
     this.cleanupConfigurationSession(session.id);
+    this.activeRunIndex.delete(session.id);
     this.notifications.deleteSession(session.id);
     this.retireDeletedData(operation, roots);
     });
@@ -7098,6 +7410,7 @@ export class SessionStore {
       this.database?.prepare("DELETE FROM connector_configuration_requests WHERE session_id = ?").run(session.id);
       this.cleanupConfigurationSession(session.id);
       this.notifications.deleteSession(session.id);
+      this.activeRunIndex.delete(session.id);
     }
     this.retireDeletedData(operation, roots);
     }, projectId);
@@ -7307,6 +7620,7 @@ export class SessionStore {
     permissionEpochId: string;
     permissionGrantId?: string;
     permissionRequestId?: string;
+    reason?: string;
     resource: string;
     session: Session;
     source: PermissionAuthorizationSource;
@@ -7325,11 +7639,64 @@ export class SessionStore {
       ...(input.permissionGrantId ? { permissionGrantId: input.permissionGrantId } : {}),
       ...(input.permissionRequestId ? { permissionRequestId: input.permissionRequestId } : {}),
       projectId: input.session.projectId,
+      ...(input.reason ? { reason: input.reason } : {}),
       resource: input.resource,
       sessionId: input.session.id,
       source: input.source,
       ...(input.toolCallId ? { toolCallId: input.toolCallId } : {}),
     };
+  }
+
+  /**
+   * The Auto preset's deterministic decision for one action. Remote shell and
+   * Python calls ask without a decision: the policy's platform and workspace
+   * are the API host's, not the remote Runner's.
+   */
+  private autoApprovalDecision(
+    session: Session,
+    action: PermissionAction,
+    resource: string,
+    description: PermissionDescription | undefined,
+  ) {
+    const platform: AutoApprovalPlatform | undefined = process.platform === "linux" ? "linux"
+      : process.platform === "darwin" ? "darwin"
+        : process.platform === "win32" ? "win32"
+          : undefined;
+    if (!platform) return undefined;
+    if ((description?.kind === "shell" || description?.kind === "python") && description.remoteHostAlias) return undefined;
+    const subagentId = description?.kind === "shell" || description?.kind === "python" ? description.subagentId : undefined;
+    const workspaceRoot = subagentId ? this.agentWorkspacePath(session.id, subagentId) : this.workspacePath(session.id);
+    const api = platform === "win32" ? win32 : posix;
+    const rawCwd = description?.kind === "shell" || description?.kind === "python" ? description.cwd : undefined;
+    const cwd = rawCwd
+      ? api.normalize(api.isAbsolute(rawCwd) ? rawCwd : api.resolve(workspaceRoot, rawCwd))
+      : workspaceRoot;
+    return decideAutoApproval({
+      action,
+      ...(description ? { description } : {}),
+      cwd,
+      homeDir: homedir(),
+      isDirectory: (candidate) => {
+        try {
+          // The policy hands over the operand as written; relative names are
+          // relative to the command's cwd, not to the API process.
+          const absolute = api.isAbsolute(candidate) ? candidate : api.resolve(cwd, candidate);
+          return statSync(absolute).isDirectory();
+        } catch {
+          return undefined;
+        }
+      },
+      platform,
+      resolveRealPath: (candidate) => {
+        try {
+          return realpathSync(candidate);
+        } catch {
+          return undefined;
+        }
+      },
+      resource,
+      workspaceRoot,
+    });
   }
 
   /**
@@ -7422,6 +7789,26 @@ export class SessionStore {
       return { allowed: true, authorization: structuredClone(authorization) };
     }
     const matcherResource = permissionMatcherResource(action, resource);
+    // The Auto preset decides before any grant: a read-only action is allowed
+    // with an audit record, an uncertain one falls through to the usual grant
+    // or card, and a high-risk match forces a card even when a grant exists.
+    const autoDecision = session.approvalMode === "auto"
+      ? this.autoApprovalDecision(session, action, resource, context.description)
+      : undefined;
+    if (autoDecision?.outcome === "allow") {
+      const authorization = this.createPermissionAuthorization({
+        action,
+        ...context,
+        outcome: "allowed",
+        permissionEpochId: session.permissionEpochId,
+        reason: autoDecision.reason,
+        resource,
+        session,
+        source: "auto",
+      });
+      await this.appendPermissionAuthorizations([authorization]);
+      return { allowed: true, authorization: structuredClone(authorization) };
+    }
     // A direct-host consent names the command's class, so a grant for
     // `gh issue` answers a different `gh issue …` line without a second card —
     // but only on the same Runner, target, account, workspace and cwd the grant was
@@ -7439,28 +7826,32 @@ export class SessionStore {
       && (grant.scope === "global"
         || (grant.scope === "project" && grant.projectId === session.projectId)
         || ((grant.scope === "conversation" || grant.scope === "session") && grant.sessionId === session.id)));
-    const grant = standing ?? this.catalog.permissionGrants.find((candidate) => candidate.action === action
+    // A high-risk match is the one decision a standing grant may not answer.
+    const grant = autoDecision?.rule === "high-risk-command" ? undefined : standing ?? this.catalog.permissionGrants.find((candidate) => candidate.action === action
       && matchesResource(candidate.resource)
       && candidate.state === "active"
       && candidate.scope === "once"
       && candidate.sessionId === session.id
       && (candidate.usesRemaining ?? 0) > 0);
     if (grant) {
-      if (grant.scope === "once") {
-        this.catalog.permissionGrants = this.catalog.permissionGrants.filter((candidate) => candidate.id !== grant.id);
-      }
-      const authorization = this.createPermissionAuthorization({
-        action,
-        ...context,
-        outcome: "allowed",
-        permissionEpochId: session.permissionEpochId,
-        permissionGrantId: grant.id,
-        resource,
-        session,
-        source: "existing_grant",
+      const authorize = (currentSession: Session) => this.createPermissionAuthorization({
+        action, ...context, outcome: "allowed", permissionEpochId: currentSession.permissionEpochId,
+        permissionGrantId: grant.id, resource, session: currentSession, source: "existing_grant",
       });
-      if (grant.scope === "once") await this.saveCatalogWithAuthorizations([authorization]);
-      else await this.appendPermissionAuthorizations([authorization]);
+      if (grant.scope === "once") {
+        const result = await this.saveCatalogWithAuthorizations(() => {
+          const current = this.catalog.permissionGrants.find((candidate) => candidate.id === grant.id);
+          if (!current || current.state !== "active" || (current.usesRemaining ?? 0) < 1) {
+            throw new SessionStoreHttpError("Permission grant changed; retry authorization", 409);
+          }
+          this.catalog.permissionGrants = this.catalog.permissionGrants.filter((candidate) => candidate.id !== grant.id);
+          const authorization = authorize(this.assertSessionWritable(sessionId));
+          return { authorizations: [authorization], authorization };
+        });
+        return { allowed: true, authorization: structuredClone(result.authorization) };
+      }
+      const authorization = authorize(this.assertSessionWritable(sessionId));
+      await this.appendPermissionAuthorizations([authorization]);
       return { allowed: true, authorization: structuredClone(authorization) };
     }
     const description = normalizePermissionDescription(context.description);
@@ -7498,97 +7889,98 @@ export class SessionStore {
     request: PermissionRequest;
     resolvedRequests: PermissionRequest[];
   }> {
-    const request = this.catalog.permissionRequests.find((candidate) => candidate.id === requestId);
-    if (!request) throw new Error("Permission request not found");
-    // An expired question stays on screen as evidence, so a decision can still
-    // arrive for it — from a stale window, a retried click, or a client that
-    // rendered before the wait ran out. It must not grant anything: the run it
-    // belonged to is gone, and `allow_matching` would write a session-wide
-    // grant from a card the user only thought they were answering (#1765).
-    if (request.state === "expired") throw new PermissionRequestExpiredError(requestId);
-    if (request.state !== "pending") throw new Error("Permission request was already decided");
-    if (!new Set<PermissionDecision>(["allow_once", "allow_matching", "deny"]).has(decision)) {
-      throw new Error("Invalid permission decision");
-    }
-    if (!request.sessionId) throw new Error("Permission decisions require a Session");
-    const session = this.assertSessionWritable(request.sessionId);
-    const decidedAt = new Date().toISOString();
-    const allowed = decision !== "deny";
-    let grant: PermissionGrant | undefined;
-    if (decision === "allow_matching") {
-      grant = {
-        action: request.action,
-        createdAt: decidedAt,
-        id: randomUUID(),
-        resource: request.description?.kind === "direct-host"
-          ? directCommandClass(request.description.command, request.description)
-          : permissionMatcherResource(request.action, request.resource),
-        scope: "session",
-        sessionId: request.sessionId,
-        state: "active",
-      };
-      this.catalog.permissionGrants.push(grant);
-    }
-    const resolvedRequests = decision === "allow_matching"
-      ? this.catalog.permissionRequests.filter((candidate) =>
-          candidate.state === "pending"
-          && candidate.sessionId === session.id
-          && candidate.action === request.action
-          && (permissionMatcherResource(candidate.action, candidate.resource) === grant!.resource
-            || (candidate.description?.kind === "direct-host"
-              && directCommandClass(candidate.description.command, candidate.description) === grant!.resource)))
-      : [request];
-    const permissionEpoch = createPermissionEpoch(
-      session.id,
-      decision === "allow_matching" && resolvedRequests.length > 1
-        ? `${resolvedRequests.length} matching ${request.action} permissions allowed`
-        : `${request.action} permission ${allowed ? "allowed" : "denied"}`,
-      memoryLostReason,
-      grant?.scope,
-      this.currentSandboxNetworkAccess(),
-    );
-    this.catalog.permissionEpochs.push(permissionEpoch);
-    session.permissionEpochId = permissionEpoch.id;
-    session.updatedAt = permissionEpoch.createdAt;
-    const authorizations = resolvedRequests.map((resolvedRequest) => {
-      resolvedRequest.decidedAt = decidedAt;
-      resolvedRequest.decision = allowed ? "allowed" : "denied";
-      resolvedRequest.state = allowed ? "allowed" : "denied";
-      resolvedRequest.decisionEpochId = permissionEpoch.id;
-      if (grant) resolvedRequest.grantId = grant.id;
-      const authorization = this.createPermissionAuthorization({
-        action: resolvedRequest.action,
-        ...(resolvedRequest.description ? { description: resolvedRequest.description } : {}),
-        ...(resolvedRequest.executionId ? { executionId: resolvedRequest.executionId } : {}),
-        outcome: allowed ? "allowed" : "denied",
-        permissionEpochId: permissionEpoch.id,
-        ...(grant ? { permissionGrantId: grant.id } : {}),
-        permissionRequestId: resolvedRequest.id,
-        resource: resolvedRequest.resource,
-        session,
-        source: decision === "deny"
-          ? "user_deny"
-          : decision === "allow_matching" && resolvedRequest.id !== request.id
-            ? "existing_grant"
-            : decision === "allow_matching"
-              ? "user_grant"
-              : "user_once",
-        ...(resolvedRequest.toolCallId ? { toolCallId: resolvedRequest.toolCallId } : {}),
+    return await this.saveCatalogWithAuthorizations(() => {
+      const request = this.catalog.permissionRequests.find((candidate) => candidate.id === requestId);
+      if (!request) throw new Error("Permission request not found");
+      // An expired question stays on screen as evidence, so a decision can still
+      // arrive for it — from a stale window, a retried click, or a client that
+      // rendered before the wait ran out. It must not grant anything: the run it
+      // belonged to is gone, and `allow_matching` would write a session-wide
+      // grant from a card the user only thought they were answering (#1765).
+      if (request.state === "expired") throw new PermissionRequestExpiredError(requestId);
+      if (request.state !== "pending") throw new Error("Permission request was already decided");
+      if (!new Set<PermissionDecision>(["allow_once", "allow_matching", "deny"]).has(decision)) {
+        throw new Error("Invalid permission decision");
+      }
+      if (!request.sessionId) throw new Error("Permission decisions require a Session");
+      const session = this.assertSessionWritable(request.sessionId);
+      const decidedAt = new Date().toISOString();
+      const allowed = decision !== "deny";
+      let grant: PermissionGrant | undefined;
+      if (decision === "allow_matching") {
+        grant = {
+          action: request.action,
+          createdAt: decidedAt,
+          id: randomUUID(),
+          resource: request.description?.kind === "direct-host"
+            ? directCommandClass(request.description.command, request.description)
+            : permissionMatcherResource(request.action, request.resource),
+          scope: "session",
+          sessionId: request.sessionId,
+          state: "active",
+        };
+        this.catalog.permissionGrants.push(grant);
+      }
+      const resolvedRequests = decision === "allow_matching"
+        ? this.catalog.permissionRequests.filter((candidate) =>
+            candidate.state === "pending"
+            && candidate.sessionId === session.id
+            && candidate.action === request.action
+            && (permissionMatcherResource(candidate.action, candidate.resource) === grant!.resource
+              || (candidate.description?.kind === "direct-host"
+                && directCommandClass(candidate.description.command, candidate.description) === grant!.resource)))
+        : [request];
+      const permissionEpoch = createPermissionEpoch(
+        session.id,
+        decision === "allow_matching" && resolvedRequests.length > 1
+          ? `${resolvedRequests.length} matching ${request.action} permissions allowed`
+          : `${request.action} permission ${allowed ? "allowed" : "denied"}`,
+        memoryLostReason,
+        grant?.scope,
+        this.currentSandboxNetworkAccess(),
+      );
+      this.catalog.permissionEpochs.push(permissionEpoch);
+      session.permissionEpochId = permissionEpoch.id;
+      session.updatedAt = permissionEpoch.createdAt;
+      const authorizations = resolvedRequests.map((resolvedRequest) => {
+        resolvedRequest.decidedAt = decidedAt;
+        resolvedRequest.decision = allowed ? "allowed" : "denied";
+        resolvedRequest.state = allowed ? "allowed" : "denied";
+        resolvedRequest.decisionEpochId = permissionEpoch.id;
+        if (grant) resolvedRequest.grantId = grant.id;
+        const authorization = this.createPermissionAuthorization({
+          action: resolvedRequest.action,
+          ...(resolvedRequest.description ? { description: resolvedRequest.description } : {}),
+          ...(resolvedRequest.executionId ? { executionId: resolvedRequest.executionId } : {}),
+          outcome: allowed ? "allowed" : "denied",
+          permissionEpochId: permissionEpoch.id,
+          ...(grant ? { permissionGrantId: grant.id } : {}),
+          permissionRequestId: resolvedRequest.id,
+          resource: resolvedRequest.resource,
+          session,
+          source: decision === "deny"
+            ? "user_deny"
+            : decision === "allow_matching" && resolvedRequest.id !== request.id
+              ? "existing_grant"
+              : decision === "allow_matching"
+                ? "user_grant"
+                : "user_once",
+          ...(resolvedRequest.toolCallId ? { toolCallId: resolvedRequest.toolCallId } : {}),
+        });
+        resolvedRequest.permissionAuthorizationId = authorization.id;
+        return authorization;
       });
-      resolvedRequest.permissionAuthorizationId = authorization.id;
-      return authorization;
+      const authorization = authorizations.find((candidate) => candidate.permissionRequestId === request.id);
+      if (!authorization) throw new Error("Permission decision did not authorize the selected request");
+      return {
+        authorization: structuredClone(authorization),
+        authorizations: structuredClone(authorizations),
+        ...(grant ? { grant: structuredClone(grant) } : {}),
+        permissionEpoch: structuredClone(permissionEpoch),
+        request: structuredClone(request),
+        resolvedRequests: structuredClone(resolvedRequests),
+      };
     });
-    const authorization = authorizations.find((candidate) => candidate.permissionRequestId === request.id);
-    if (!authorization) throw new Error("Permission decision did not authorize the selected request");
-    await this.saveCatalogWithAuthorizations(authorizations);
-    return {
-      authorization: structuredClone(authorization),
-      authorizations: structuredClone(authorizations),
-      ...(grant ? { grant: structuredClone(grant) } : {}),
-      permissionEpoch: structuredClone(permissionEpoch),
-      request: structuredClone(request),
-      resolvedRequests: structuredClone(resolvedRequests),
-    };
   }
 
   async cancelPendingPermissionRequest(requestId: string): Promise<PermissionRequest | undefined> {
@@ -7645,7 +8037,7 @@ export class SessionStore {
     session: Session;
   }> {
     const session = this.assertSessionWritable(sessionId);
-    if (approvalMode !== "always_allow" && approvalMode !== "ask_for_dangerous") {
+    if (approvalMode !== "always_allow" && approvalMode !== "ask_for_dangerous" && approvalMode !== "auto") {
       throw new Error("Invalid approval mode");
     }
     if (session.approvalMode === approvalMode) {
@@ -7658,48 +8050,53 @@ export class SessionStore {
         session: structuredClone(session),
       };
     }
-    const permissionEpoch = createPermissionEpoch(
-      session.id,
-      `Approval mode changed to ${approvalMode}`,
-      memoryLostReason,
-      undefined,
-      this.currentSandboxNetworkAccess(),
-    );
-    session.approvalMode = approvalMode;
-    session.permissionEpochId = permissionEpoch.id;
-    session.updatedAt = permissionEpoch.createdAt;
-    this.catalog.permissionEpochs.push(permissionEpoch);
-    const resolvedPendingRequests = approvalMode === "always_allow"
-      ? this.catalog.permissionRequests.filter((request) =>
-          request.sessionId === session.id && request.state === "pending")
-      : [];
-    const authorizations = resolvedPendingRequests.map((request) => {
-      request.decidedAt = permissionEpoch.createdAt;
-      request.decision = "allowed";
-      request.decisionEpochId = permissionEpoch.id;
-      request.state = "allowed";
-      const authorization = this.createPermissionAuthorization({
-        action: request.action,
-        ...(request.description ? { description: request.description } : {}),
-        ...(request.executionId ? { executionId: request.executionId } : {}),
-        outcome: "allowed",
-        permissionEpochId: permissionEpoch.id,
-        permissionRequestId: request.id,
-        resource: request.resource,
-        session,
-        source: "always_allow",
-        ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
+    return await this.saveCatalogWithAuthorizations(() => {
+      const session = this.assertSessionWritable(sessionId);
+      const permissionEpoch = createPermissionEpoch(
+        session.id,
+        `Approval mode changed to ${approvalMode}`,
+        memoryLostReason,
+        undefined,
+        this.currentSandboxNetworkAccess(),
+      );
+      session.approvalMode = approvalMode;
+      session.permissionEpochId = permissionEpoch.id;
+      session.updatedAt = permissionEpoch.createdAt;
+      this.catalog.permissionEpochs.push(permissionEpoch);
+      // Auto does not settle pending cards: whether each one would be allowed
+      // depends on its command and paths, and leaving the question is safer than
+      // guessing on the reader's behalf. Only Always Allow settles them all.
+      const resolvedPendingRequests = approvalMode === "always_allow"
+        ? this.catalog.permissionRequests.filter((request) =>
+            request.sessionId === session.id && request.state === "pending")
+        : [];
+      const authorizations = resolvedPendingRequests.map((request) => {
+        request.decidedAt = permissionEpoch.createdAt;
+        request.decision = "allowed";
+        request.decisionEpochId = permissionEpoch.id;
+        request.state = "allowed";
+        const authorization = this.createPermissionAuthorization({
+          action: request.action,
+          ...(request.description ? { description: request.description } : {}),
+          ...(request.executionId ? { executionId: request.executionId } : {}),
+          outcome: "allowed",
+          permissionEpochId: permissionEpoch.id,
+          permissionRequestId: request.id,
+          resource: request.resource,
+          session,
+          source: "always_allow",
+          ...(request.toolCallId ? { toolCallId: request.toolCallId } : {}),
+        });
+        request.permissionAuthorizationId = authorization.id;
+        return authorization;
       });
-      request.permissionAuthorizationId = authorization.id;
-      return authorization;
+      return {
+        authorizations: structuredClone(authorizations),
+        permissionEpoch: structuredClone(permissionEpoch),
+        resolvedPendingRequests: structuredClone(resolvedPendingRequests),
+        session: structuredClone(session),
+      };
     });
-    await this.saveCatalogWithAuthorizations(authorizations);
-    return {
-      authorizations: structuredClone(authorizations),
-      permissionEpoch: structuredClone(permissionEpoch),
-      resolvedPendingRequests: structuredClone(resolvedPendingRequests),
-      session: structuredClone(session),
-    };
   }
 
   async revokePermissionGrant(grantId: string, memoryLostReason?: string): Promise<PermissionGrant> {
@@ -7733,6 +8130,19 @@ export class SessionStore {
     return [...this.catalog.environments];
   }
 
+  /** Drop Session pins naming environments that left the local catalog. */
+  private clearSessionEnvironmentPins(environmentIds: ReadonlySet<string>): void {
+    for (const session of this.catalog.sessions) {
+      const pinned = session.settingsOverrides?.externalEnvironmentId;
+      if (typeof pinned !== "string" || !environmentIds.has(pinned)) continue;
+      const input: RuntimeSettingsOverrides = { ...session.settingsOverrides };
+      delete input.externalEnvironmentId;
+      const normalized = this.normalizeSessionOverrides(input, session.settingsOverrides);
+      session.settingsOverrides = normalized;
+      session.updatedAt = new Date().toISOString();
+    }
+  }
+
   async replaceScientificEnvironmentCatalog(
     environments: Environment[],
     revisions: EnvironmentRevision[],
@@ -7740,7 +8150,22 @@ export class SessionStore {
   ): Promise<void> {
     // Remote execution imports immutable audit revisions, not the local
     // environment picker. Refreshing either Runner must retain past run refs.
+    const previousExternalIds = new Set(this.catalog.environments
+      .filter((environment) => environment.kind === "external")
+      .map((environment) => environment.id));
     if (runnerId === "local") this.catalog.environments = structuredClone(environments);
+    if (this.catalog.defaultExternalEnvironmentId
+      && !this.catalog.environments.some((environment) => environment.id === this.catalog.defaultExternalEnvironmentId
+        && environment.kind === "external")) {
+      delete this.catalog.defaultExternalEnvironmentId;
+    }
+    if (runnerId === "local") {
+      // A Session pinned to an environment that no longer exists would fail
+      // every execution until someone reset the row by hand.
+      const current = new Set(this.catalog.environments.map((environment) => environment.id));
+      const removed = new Set([...previousExternalIds].filter((id) => !current.has(id)));
+      if (removed.size) this.clearSessionEnvironmentPins(removed);
+    }
     const systemRevisions = this.catalog.environmentRevisions
       .filter((revision) => isSystemEnvironmentRevisionId(revision.id));
     if (!systemRevisions.some((revision) => revision.id === DEFAULT_ENVIRONMENT_REVISION_ID)) {
@@ -7799,6 +8224,74 @@ export class SessionStore {
       .toSorted((left, right) => left.queueOrder - right.queueOrder || left.createdAt.localeCompare(right.createdAt));
   }
 
+  /** Keep the active-run index in step with one run write.
+   *
+   * Each Session keeps every unfinished run, not only the highest-priority one: a
+   * terminal event for that winner must reveal the queued run behind it, not
+   * erase the Session's indicator until the next list read. */
+  private indexActiveRun(sessionId: string, run: Pick<SessionRun, "id" | "status">): void {
+    const runs = this.activeRunIndex.get(sessionId) ?? new Map<string, SessionActiveRun["status"]>();
+    if (run.status !== "blocked" && run.status !== "running" && run.status !== "queued") {
+      runs.delete(run.id);
+      if (runs.size === 0) this.activeRunIndex.delete(sessionId);
+      else this.activeRunIndex.set(sessionId, runs);
+      return;
+    }
+    runs.set(run.id, run.status);
+    this.activeRunIndex.set(sessionId, runs);
+  }
+
+  /** Build the active-run index once, from every Session's runs file.
+   *
+   * Runs are stored one JSON file per Session, so there is no table or single
+   * file to join. Paying that scan once at load keeps the sidebar's listing from
+   * opening N files on every refresh; `indexActiveRun` keeps the result true as
+   * runs are created, change status, or are deleted. */
+  private async rebuildActiveRunIndex(): Promise<void> {
+    const index = new Map<string, Map<string, SessionActiveRun["status"]>>();
+    for (const session of this.catalog.sessions) {
+      // One unreadable run history must not keep the whole service from
+      // starting; that Session simply shows no indicator until it is repaired.
+      const runs = await this.readArray<SessionRun>(this.sessionRunsPath(session.id)).catch(() => [] as SessionRun[]);
+      const active = new Map<string, SessionActiveRun["status"]>();
+      for (const run of runs) {
+        if (run.status === "blocked" || run.status === "running" || run.status === "queued") {
+          active.set(run.id, run.status);
+        }
+      }
+      if (active.size > 0) index.set(session.id, active);
+    }
+    this.activeRunIndex = index;
+    this.activeRunIndexReady = true;
+  }
+
+  /**
+   * Every Session's one unfinished run, for the sidebar's project listing.
+   *
+   * A map lookup per row, not a run read: the index is built once at load and
+   * maintained by every run mutation. A Session can hold a running turn with
+   * more messages queued behind it; the stored runs are reduced here to the
+   * highest-priority one (`blocked > running > queued`), matching the one
+   * indicator its row can draw.
+   */
+  async listActiveSessionRuns(sessionIds: readonly string[]): Promise<Map<string, SessionActiveRun>> {
+    if (!this.activeRunIndexReady) await this.rebuildActiveRunIndex();
+    const active = new Map<string, SessionActiveRun>();
+    for (const sessionId of sessionIds) {
+      const runs = this.activeRunIndex.get(sessionId);
+      if (runs === undefined) continue;
+      let selected: SessionActiveRun | undefined;
+      for (const [runId, status] of runs) {
+        if (selected === undefined
+          || ACTIVE_SESSION_RUN_PRIORITY[status] > ACTIVE_SESSION_RUN_PRIORITY[selected.status]) {
+          selected = { id: runId, status };
+        }
+      }
+      if (selected !== undefined) active.set(sessionId, selected);
+    }
+    return active;
+  }
+
   async getSessionRun(sessionId: string, runId: string): Promise<SessionRun | undefined> {
     return (await this.listSessionRuns(sessionId)).find((run) => run.id === runId);
   }
@@ -7809,13 +8302,15 @@ export class SessionStore {
     if (["queued", "running", "blocked"].includes(imported.status)) {
       throw new Error("Imported runs must have a terminal status");
     }
-    return await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(sessionId), (runs) => {
+    const run = await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(sessionId), (runs) => {
       const run = { ...structuredClone(imported), sessionId, notificationDelivery: undefined };
       if (runs.some((item) => item.id === run.id)) throw new Error("Duplicate imported run id");
       if (!this.isResearchRestoring(sessionId)) run.queueOrder = runs.reduce((max, item) => Math.max(max, item.queueOrder), 0) + 1;
       runs.push(run);
       return structuredClone(run);
     });
+    this.indexActiveRun(sessionId, run);
+    return run;
   }
 
   async createSessionRun(input: {
@@ -7839,7 +8334,7 @@ export class SessionStore {
     // writers to the same session-runs file would otherwise overwrite each
     // other with stale snapshots (lost update). queueOrder is derived from the
     // latest array inside the barrier for the same reason.
-    return await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(input.sessionId), (runs) => {
+    const run = await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(input.sessionId), (runs) => {
       const run: SessionRun = {
         ...(input.notificationDelivery ? { notificationDelivery: structuredClone(input.notificationDelivery) } : {}),
         ...(input.automaticWake ? { automaticWake: true } : {}),
@@ -7865,6 +8360,8 @@ export class SessionStore {
       runs.push(run);
       return structuredClone(run);
     });
+    this.indexActiveRun(input.sessionId, run);
+    return run;
   }
 
   /** Rewrite the queue order of the still-queued runs from the caller's list.
@@ -7911,13 +8408,15 @@ export class SessionStore {
     changes: Partial<Omit<SessionRun, "id" | "queueOrder" | "sessionId">>,
   ): Promise<SessionRun> {
     if (!this.getSession(sessionId)) throw new Error("Session not found");
-    return await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(sessionId), (runs) => {
+    const run = await this.mutateArray<SessionRun, SessionRun>(this.sessionRunsPath(sessionId), (runs) => {
       const index = runs.findIndex((run) => run.id === runId);
       if (index < 0) throw new Error("Run not found");
       const next = { ...runs[index]!, ...structuredClone(changes) };
       runs[index] = next;
       return structuredClone(next);
     });
+    this.indexActiveRun(sessionId, run);
+    return run;
   }
 
   async updateSessionRunStatus(
@@ -7937,7 +8436,7 @@ export class SessionStore {
     details: Partial<Pick<SessionRun, "assistantMessageId" | "blockedReason" | "endedOn" | "error" | "finishedAt" | "startedAt" | "userMessageId">> = {},
   ): Promise<SessionRun | undefined> {
     if (!this.getSession(sessionId)) throw new Error("Session not found");
-    return await this.mutateArray<SessionRun, SessionRun | undefined>(this.sessionRunsPath(sessionId), (runs) => {
+    const run = await this.mutateArray<SessionRun, SessionRun | undefined>(this.sessionRunsPath(sessionId), (runs) => {
       const index = runs.findIndex((run) => run.id === runId);
       if (index < 0) throw new Error("Run not found");
       if (runs[index]!.status !== expectedStatus) return undefined;
@@ -7945,6 +8444,8 @@ export class SessionStore {
       runs[index] = next;
       return structuredClone(next);
     });
+    if (run !== undefined) this.indexActiveRun(sessionId, run);
+    return run;
   }
 
   async listSessionRunEvents(sessionId: string, runId: string, after = 0): Promise<SessionRunEvent[]> {
@@ -8786,10 +9287,35 @@ export class SessionStore {
     });
   }
 
+  /** The data-directory half of a Session's storage. Subagent workspaces and
+   *  bookkeeping stay here for every Project kind, including external ones, so
+   *  deleting a Session never reaches into the user's folder through them. */
+  private sessionDataDir(session: Pick<Session, "id" | "projectId">): string {
+    return resolve(this.dataDir, "projects", session.projectId, "sessions", session.id);
+  }
+
   workspacePath(sessionId: string): string {
     const session = this.getSession(sessionId);
     if (!session) throw new Error("Session not found");
-    return resolve(this.dataDir, "projects", session.projectId, "sessions", session.id, "workspace");
+    const project = this.getProject(session.projectId);
+    if (project?.workspaceKind === "external") {
+      if (!project.externalRoot) {
+        throw new SessionStoreHttpError("This Project's external folder is missing. Choose the folder again before running.", 409, "EXTERNAL_WORKSPACE_MISSING");
+      }
+      // Stored as the real path at creation, so a renamed or replaced folder is
+      // never silently followed to a different target.
+      return project.externalRoot;
+    }
+    return resolve(this.sessionDataDir(session), "workspace");
+  }
+
+  /** The external root of the Session's Project, or `undefined` for a managed
+   *  Project. The runner needs it to authorize (and exempt from quota) the
+   *  user's own directory. */
+  externalRootForSession(sessionId: string): string | undefined {
+    const session = this.getSession(sessionId);
+    const project = session && this.getProject(session.projectId);
+    return project?.workspaceKind === "external" ? project.externalRoot : undefined;
   }
 
   /** Stable Agent-instance × Runner identity. Paths are never used as an authorization grant. */
@@ -8801,9 +9327,13 @@ export class SessionStore {
   }
 
   agentWorkspacePath(sessionId: string, subagentId: string): string {
-    const main = this.workspacePath(sessionId);
+    const session = this.getSession(sessionId);
+    if (!session) throw new Error("Session not found");
     const identity = this.workspaceIdentity(sessionId, `subagent:${subagentId}`);
-    return resolve(main, "..", "agent-workspaces", identity.id);
+    // Deliberately a sibling of the managed workspace inside the data dir, not
+    // a sibling of workspacePath(): for an external Project that would create
+    // the subagent's private tree next to the user's chosen folder.
+    return resolve(this.sessionDataDir(session), "agent-workspaces", identity.id);
   }
 
   async createAgentWorkspace(sessionId: string, subagentId: string): Promise<void> {

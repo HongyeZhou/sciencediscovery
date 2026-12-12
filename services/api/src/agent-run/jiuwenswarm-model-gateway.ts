@@ -18,6 +18,7 @@ import type { AddressInfo } from "node:net";
 import { recordingStage, waitForRecording } from "./recording-wait.js";
 import { recordInvalidArguments } from "./model-argument-diagnostics.js";
 import { sdPerfApi } from "./sd-perf.js";
+import { MAX_AUTH_RENEWALS, isInvalidTokenMessage, waitForRenewedToken } from "../auth-renewal.js";
 
 import {
   ModelRequestError,
@@ -36,7 +37,7 @@ import {
   type ModelWireErrorClass,
   type WireToolSpec,
 } from "@sciencediscovery/model";
-import { missingRequiredArguments } from "@sciencediscovery/tools";
+import { missingRequiredArguments, retiredToolGuidance } from "@sciencediscovery/tools";
 
 /**
  * The model, as JiuwenSwarm sees it: an OpenAI chat-completions endpoint on loopback.
@@ -203,6 +204,17 @@ const MAX_RECOVERY_ATTEMPTS = 2;
  * been exposed to Swarm, and must never turn a tool round into a duplicate.
  */
 const MAX_STREAM_RETRIES = 4;
+/**
+ * A credits access token can expire while a run is in flight. Only the client
+ * (browser/desktop) can renew it and write it back to the provider, so an
+ * `invalid_token` 401 waits briefly for that write instead of failing the run;
+ * one renewal per request is retried (see `auth-renewal.ts`).
+ */
+const isExpiredCredentialError = (error: unknown, classification: string) =>
+  classification === "provider_http"
+  && error instanceof ModelRequestError
+  && error.statusCode === 401
+  && isInvalidTokenMessage(error.message);
 const finishReason = (turn: ModelTurn) => turn.truncated ? "length" : turn.toolCalls.length ? "tool_calls" : "stop";
 /** Which recovery attempt a request is, from the feedback Swarm's recovery boundary appended last. */
 const recoveryAttemptOf = (body: ChatRequest) => {
@@ -262,6 +274,15 @@ export interface ModelGatewayLifecycle {
   onUsage?(usage: ModelUsage | undefined): void;
   /** Synchronous admission, before sending a task model request upstream. */
   beforeTurn?(): void;
+  onToolBatch?(calls: readonly ModelTurn["toolCalls"][number][]): void;
+  turnReviewFeedback?: string;
+  /**
+   * The run waits on something outside it, so its deadlines stand still until
+   * the returned release is called. Waiting for the client to renew an expired
+   * credential is such a wait: a run whose turn budget is nearly spent must not
+   * be ended by the time the machine needs to renew its token.
+   */
+  beginExternalWait?(): () => void;
   /**
    * Whether every task request comes from a Swarm instance with the output-recovery boundary
    * (default true). JiuwenSwarm's own sub-agents share this gateway without it and would take a
@@ -301,6 +322,9 @@ export async function startModelGateway(
   /** The token for the next upstream request. Read per request so a run
    *  follows a credential rotated while it is running. */
   resolveToken?: () => string | undefined,
+  /** How long an expired-credential 401 may wait for the client's write.
+   *  Zero for a custom key, which no client will rotate while the run waits. */
+  renewalWaitMs?: number,
 ): Promise<ModelGateway> {
   const token = randomUUID();
   const produced = new Map<string, Record<string, unknown>>();
@@ -396,6 +420,16 @@ export async function startModelGateway(
     const { history, systemPrompt, tools } = translated;
     const housekeeping = request.headers["x-sciencediscovery-model-purpose"] === "housekeeping";
     const auxiliary = housekeeping || isSwarmCompaction(body);
+    // The Adapter sends the original prompt to the SDK. Add feedback on the
+    // model wire only, so a consumed diagnostic cannot reappear in saved history.
+    const feedback = auxiliary ? undefined : lifecycle?.turnReviewFeedback;
+    if (feedback) {
+      const index = history.findLastIndex(message => message.role === "user");
+      if (index >= 0) {
+        const message = history[index]!;
+        history[index] = { ...message, content: `${textOf(message.content)}\n\n${feedback}` };
+      }
+    }
     // The legacy default-model route selects the latest active endpoint, not
     // necessarily the owner of its housekeeping work. It cannot renew a run.
     const progress = () => { if (!housekeeping) lifecycle?.progress(); };
@@ -465,36 +499,54 @@ export async function startModelGateway(
       // completion rule. A task turn that answers nothing and calls nothing
       // cannot advance the run, whatever finish reason the provider claimed.
       if (!auxiliary && isEmptyTerminalTurn(turn)) throw new EmptyModelTurnError(turn.wireDiagnostics);
+      // Swarm correlates tool replies by call ID. Withhold a colliding batch
+      // before dispatch so two side effects cannot share one model receipt.
+      const seenIds = new Set<string>();
+      const duplicateIds: WithheldCall[] = [];
+      const retiredCalls: WithheldCall[] = [];
+      for (const call of turn.toolCalls) {
+        if (seenIds.has(call.id)) duplicateIds.push({ call, reason: "duplicate tool call ID" });
+        seenIds.add(call.id);
+        const guidance = retiredToolGuidance(call.name);
+        if (typeof guidance === "string" && !tools.some(tool => tool.name === call.name)) {
+          retiredCalls.push({ call, reason: guidance });
+        }
+      }
+      const unsafe = [...unparseable, ...duplicateIds, ...retiredCalls];
       // A call that left out an argument the tool cannot run without can never
       // succeed as it stands. It is withheld like an unparseable one, so the
       // model re-issues it complete instead of the run showing a failed tool
       // card for a call that was never executable.
       const incomplete: WithheldCall[] = turn.toolCalls.filter(call => !call.argsParseError && missingArgumentsOf(call).length)
         .map((call) => ({ call, reason: `missing required argument: ${missingArgumentsOf(call).join(", ")}` }));
-      if (!unparseable.length && !incomplete.length) return [];
+      if (!unsafe.length && !incomplete.length) return [];
       if (auxiliary) throw new Error("Model returned invalid tool arguments");
       const recovery = recoveryAttemptOf(body);
       // The last recovery attempt lets a call that only left out an argument
       // through: the tool answers it with its own invalid-arguments result, and
       // the run continues as it did before instead of ending on withheld calls.
-      if (!unparseable.length && (recovery ?? 0) >= MAX_RECOVERY_ATTEMPTS) return [];
+      if (!unsafe.length && (recovery ?? 0) >= MAX_RECOVERY_ATTEMPTS) return [];
       if (lifecycle?.recoversWithheldCalls === false) {
         // Without the boundary there is no way to ask the model to re-issue the
         // call. Unparseable arguments fail the request; a call that only left
         // out an argument goes to the tool, which rejects it by itself.
-        if (!unparseable.length) return [];
-        lastFailure = { requestId: id, tools: unparseable.map(item => item.call.name).slice(0, 20),
+        if (!unsafe.length) return [];
+        lastFailure = { requestId: id, tools: unsafe.map(item => item.call.name).slice(0, 20),
           ...(recovery ? { recoveryAttempts: recovery } : {}) };
         throw new Error("Model returned invalid tool arguments");
       }
-      lastFailure = { requestId: id, tools: [...unparseable, ...incomplete].map(item => item.call.name).slice(0, 20),
+      const invalid = [...unsafe, ...incomplete];
+      lastFailure = { requestId: id, tools: invalid.map(item => item.call.name).slice(0, 20),
         ...(recovery ? { recoveryAttempts: recovery } : {}) };
-      return [...unparseable, ...incomplete];
+      return invalid;
     };
     // Reuses the output-limit finish so any Swarm boundary that already holds back a cut response
     // treats this one the same; the marker tells the recovery which feedback to give.
     const withheldNotice = (turn: ModelTurn, invalid: readonly WithheldCall[]) =>
       `${textOf(turn.assistantMessage.content) ? "\n\n" : ""}${invalidNotice(invalid)}`;
+    const publishToolBatch = (turn: ModelTurn, invalid: readonly WithheldCall[]) => {
+      if (!auxiliary && !turn.truncated && !invalid.length && turn.toolCalls.length) lifecycle?.onToolBatch?.(turn.toolCalls);
+    };
     const streamStarted = Date.now();
     let upstreamChunks = 0, downstreamChunks = 0, toolArgumentChars = 0;
     let lastUpstreamAt = streamStarted, lastDownstreamAt = streamStarted, lastLogAt = 0;
@@ -580,6 +632,7 @@ export async function startModelGateway(
           console.warn(`[model-gateway] retrying an empty terminal model turn request=${id} classification=${classification} attempt=${attempt}/${maxRetries} delayMs=${delayMs}`);
         },
       });
+      let authRenewals = 0;
       for (let attempt = 0; ; attempt += 1) {
         try {
           return await streamer(requestEndpoint, systemPrompt, history, tools, requestPolicy, controller.signal, replay.callbacksFor(attempt, callbacks));
@@ -591,6 +644,30 @@ export async function startModelGateway(
           // turn that exposed text, and never retry auxiliary housekeeping.
           if (await replay.replay(error)) continue;
           const classification = classifyModelWireError(error);
+          if (isExpiredCredentialError(error, classification) && !auxiliary && !state.text
+            && authRenewals < MAX_AUTH_RENEWALS) {
+            // Renewing is the client's work, not this run's: its deadlines
+            // stand still while the request holds for the renewed token.
+            const releaseWait = lifecycle?.beginExternalWait?.();
+            let renewed: string | undefined;
+            try {
+              renewed = await waitForRenewedToken({
+                rejected: requestEndpoint.apiToken,
+                resolveToken,
+                signal: controller.signal,
+                ...(renewalWaitMs === undefined ? {} : { waitMs: renewalWaitMs }),
+              });
+            } finally {
+              releaseWait?.();
+            }
+            if (renewed) {
+              authRenewals += 1;
+              streamRetryErrors.push(classification);
+              requestEndpoint = { ...requestEndpoint, apiToken: renewed };
+              console.warn(`[model-gateway] retrying with a renewed account token request=${id}`);
+              continue;
+            }
+          }
           if (attempt >= MAX_STREAM_RETRIES || auxiliary || !["network", "timeout"].includes(classification) || state.text) throw error;
           streamRetryErrors.push(classification);
           const delayMs = 250 * 2 ** attempt;
@@ -659,6 +736,7 @@ export async function startModelGateway(
         controller.signal.throwIfAborted();
         await recordInvalidArguments(turn, id);
         const invalid = invalidCalls(turn);
+        publishToolBatch(turn, invalid);
         start();
         if (!auxiliary) remember(turn, body);
         if (turn.truncated) {
@@ -690,6 +768,7 @@ export async function startModelGateway(
       controller.signal.throwIfAborted();
       await recordInvalidArguments(turn, id);
       const invalid = invalidCalls(turn);
+      publishToolBatch(turn, invalid);
       if (!auxiliary) remember(turn, body);
       await record(turn);
       const content = typeof turn.assistantMessage.content === "string" ? turn.assistantMessage.content : textOf(turn.assistantMessage.content);

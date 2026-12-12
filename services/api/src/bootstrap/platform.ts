@@ -16,7 +16,7 @@ import { ExecutionRouter } from "@sciencediscovery/execution-router";
 import { createIdeaResearchClient } from "../idea-tree/research.js";
 import { resolve } from "node:path";
 
-import { McpSourceCatalog, type McpTransportClient } from "@sciencediscovery/data-source";
+import { McpSourceCatalog, type McpTransportClient, type SourceReadinessOverride } from "@sciencediscovery/data-source";
 import { SourceOutages } from "@sciencediscovery/data-source";
 import { RemoteComputeClient } from "@sciencediscovery/executor";
 import { isLoopback } from "@sciencediscovery/network";
@@ -89,6 +89,14 @@ export interface ApiServerDependencies {
    *  A case can also swap it to prove which routes charge disk and which only write
    *  the response. */
   measureResearchPackageCapacity?: (dataDir: string) => Promise<PackageCapacity>;
+  /** Test seam: shorten the boot companions' settle delays (production: 10 s for the
+   *  model-secret-key warm, 2 s for the first MCP catalog refresh) so a case can close
+   *  the server while one is in flight without waiting seconds for it. */
+  bootModelSecretKeyWarmDelayMs?: number;
+  bootCatalogRefreshDelayMs?: number;
+  /** Test seam: replace the boot model-secret-key resolution (default `modelSecretKey`)
+   *  so a case can hold it in flight across a close and observe its key-file write. */
+  bootModelSecretKey?: (path: string) => Promise<unknown>;
 }
 
 async function initializeComponent<T>(component: string, operation: () => Promise<T>): Promise<T> {
@@ -163,7 +171,7 @@ export function createPlatformServices(
     runnerMaxWorkspaceBytes: config.runnerMaxWorkspaceBytes,
     uploadMaxFileBytes: config.workspaceUpload.maxFileBytes,
     uploadMaxRequestBytes: config.workspaceUpload.maxRequestBytes,
-  }, config.memoryGraph.neo4jPassword, config.memoryGraph.available !== false);
+  }, config.memoryGraph.neo4jPassword, config.memoryGraph.available !== false, config.accountsBaseUrl);
   const skillCatalog = new SkillCatalog(config.dataDir, repositoryRoot);
   const runnerClient = new RunnerClient(config.runnerUrl, config.runnerToken, () => store.resolveProxy());
   // Execution router: registry + capability probing (reuses the runner's
@@ -182,7 +190,8 @@ export function createPlatformServices(
       let forced = 0;
       for (const project of store.listProjects()) {
         for (const session of store.listSessions(project.id, "all")) {
-          if (session.approvalMode !== "always_allow") continue;
+          if (session.approvalMode !== "always_allow" && session.approvalMode !== "auto") continue;
+          const previousApprovalMode = session.approvalMode;
           const modeChange = await store.setApprovalMode(
             session.id,
             "ask_for_dangerous",
@@ -191,7 +200,7 @@ export function createPlatformServices(
           await publishApprovalModeChange(store, session.id, {
             approvalMode: modeChange.session.approvalMode,
             permissionEpochId: modeChange.permissionEpoch.id,
-            previousApprovalMode: "always_allow",
+            previousApprovalMode,
           });
           forced += 1;
         }
@@ -262,9 +271,43 @@ export function createPlatformServices(
     // One instance for both sides: the broker records an outage and the catalog
   // reports it in `getStatus`, so they must not fall back to two defaults.
   const mcpSourceOutages = new SourceOutages();
+  // LLM Wiki's readiness is a property of this deployment (its origin and the
+  // upstream service), so its check lives here rather than in the shared catalog
+  // (review F3). The probe never touches the governance broker: it runs for the
+  // whole instance, before any Session exists, and reports a status only.
+  const wikiReadiness = async (sourceId: string): Promise<SourceReadinessOverride | undefined> => {
+    if (sourceId !== "llm-wiki") return undefined;
+    if (!process.env.SCIENCE_AGENT_LLM_WIKI_URL?.trim()) {
+      return { error: "LLM Wiki origin is not configured", status: "misconfigured" };
+    }
+    try {
+      const source = mcpRegistry.get("llm-wiki");
+      const tool = source.manifest.tools.search!;
+      const proxy = mcpProxyMap()["llm-wiki"];
+      const response = await mcpGateway.invoke({
+        arguments: { query: "health", limit: 1 },
+        context: { projectId: "", sessionId: "", toolCallId: "readiness", turnId: "readiness" },
+        execution: { maxResponseBytes: 2_000_000, retryPolicy: { ...tool.retryPolicy, maxAttempts: 1 }, timeoutMs: 5000 },
+        ...(proxy ? { proxy } : {}),
+        requestId: "llm-wiki-readiness", serverId: "llm-wiki", toolName: "search",
+      });
+      if (response.isError) throw new Error("upstream request failed");
+      await source.normalizeResult({ source: source.manifest, tool, retrievedAt: new Date().toISOString() }, {
+        content: response.content, isError: response.isError,
+        ...(response.structuredContent !== undefined ? { structuredContent: response.structuredContent } : {}),
+      });
+      return undefined;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const reason = /\b(401|403)\b/.test(message) ? "authentication failed"
+        : /timeout|timed out|deadline/i.test(message) ? "timed out"
+          : /Invalid LLM Wiki|must contain pages|JSON/i.test(message) ? "invalid search response" : "request failed";
+      return { error: `LLM Wiki upstream check failed: ${reason}`, status: "unavailable" };
+    }
+  };
   const mcpCatalog = new McpSourceCatalog(mcpRegistry, mcpGateway, mcpProxyMap,
     (catalog) => customMcpServers.applyCatalog(catalog), mcpSourceOutages,
-    () => customMcpServers.discoveryRevision());
+    () => customMcpServers.discoveryRevision(), wikiReadiness);
   // WebBroker mirrors successful web_search / web_fetch to the graph (WebPage
   // nodes by URL); the registry's ``toolGraphType(...)`` gates the emit. The
   // sink is the same instance used by the MCP broker — fire-and-forget in
@@ -549,7 +592,7 @@ export function createPlatformServices(
       const wanted = runId?.trim().replace(/^subtask:evolve:/, "");
       const runs = await evolutionStore.listRuns(turn.sessionId);
       const run = wanted
-        ? await evolutionStore.readRun(wanted)
+        ? runs.find((candidate) => candidate.id === wanted)
         : runs.sort((left, right) => right.createdAt.localeCompare(left.createdAt))[0];
       if (!run || run.sessionId !== turn.sessionId) {
         // The reader is a model deciding what to call next; a bare "not found"
@@ -673,6 +716,7 @@ export async function initializePlatformServices(
     store,
     webBroker,
   } = services;
+  await initializeComponent("custom_mcp_servers", () => services.customMcpServers.load());
   const connectorPlugins = await services.connectorPlugins;
   await connectorPlugins.start(new AbortController().signal);
   for (const contribution of connectorPlugins.contributions) {
@@ -688,7 +732,6 @@ export async function initializePlatformServices(
     });
   }
   store.setAvailableSkillIds(skillCatalog.ids());
-  await initializeComponent("custom_mcp_servers", () => services.customMcpServers.load());
   await initializeComponent("session_store", () => store.load());
   // A first install opens on one real Session rather than an empty sidebar.
   // Its own runs are finished, so run recovery leaves them alone. A sample

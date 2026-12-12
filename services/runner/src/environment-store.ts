@@ -15,9 +15,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream } from "node:fs";
-import { constants, existsSync } from "node:fs";
+import { constants, existsSync, accessSync } from "node:fs";
 import { access, chmod, copyFile, mkdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { basename, dirname, isAbsolute, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 
 import type {
@@ -25,15 +25,29 @@ import type {
   EnvironmentLocalWheel,
   EnvironmentPackageManager,
   EnvironmentRevision,
+  ExternalEnvironmentCapability,
+  ExternalEnvironmentDetails,
+  ExternalEnvironmentValidationResult,
   ScientificEnvironmentSetup,
   ScientificEnvsCapability,
   ScientificLanguage,
 } from "@sciencediscovery/schema";
 import {
   ENVIRONMENT_PACKAGE_SOURCE_PRESETS,
+  externalEnvironmentSupport,
   externalUrl,
   normalizePipIndexUrl,
 } from "@sciencediscovery/schema";
+
+import {
+  externalEnvironmentInventory,
+  externalEnvironmentProvenanceId,
+  externalEnvironmentRevisionId,
+  externalEnvironmentSnapshot,
+  externalEnvironmentSnapshotRef,
+  externalHostEnvironment,
+  probeExternalEnvironment,
+} from "./external-environment.js";
 
 import micromambaManifest from "./micromamba-releases.json" with { type: "json" };
 import { EnvironmentAccess } from "./environment-access.js";
@@ -56,6 +70,7 @@ import { withProxyFetch, proxyProcessEnvironment, redactNetworkError, type Netwo
 
 const execFileAsync = promisify(execFile);
 const CATALOG_VERSION = 1;
+const EXTERNAL_CATALOG_VERSION = 1;
 const MANAGED_MICROMAMBA_VERSION = micromambaManifest.version;
 const MANAGED_MICROMAMBA_BASE_URL = `${micromambaManifest.baseUrl}/${MANAGED_MICROMAMBA_VERSION}`;
 const MANAGED_MICROMAMBA_RELEASES = micromambaManifest.releases;
@@ -139,6 +154,8 @@ export type ProvisionerInstaller = (destination: string) => Promise<void>;
 
 export interface EnvironmentStoreConfig {
   allowedChannels: string[];
+  /** Linux bubblewrap executable; the external save-time probe runs inside it. */
+  bwrapPath?: string;
   enabled: boolean;
   packageCacheDir?: string;
   platform?: string;
@@ -152,6 +169,12 @@ export interface EnvironmentRuntime {
   interpreterPath: string;
   prefixPath: string;
   revision: EnvironmentRevision;
+  /**
+   * Always false in production. Execution mounts every prefix read-only so
+   * ordinary code cannot rewrite the interpreter a later install would run on
+   * the host; the switch exists only for tests that prove the bind argument.
+   */
+  writable?: boolean;
 }
 
 /**
@@ -505,8 +528,13 @@ export async function executeEnvironmentCommand(executable: string, args: string
 
 export class EnvironmentStore {
   private catalog = emptyCatalog();
+  private externalEnvironments: Environment[] = [];
+  private externalIsolationAvailable = false;
+  private readonly pendingExternalValidations = new Map<string, Promise<ExternalEnvironmentValidationResult>>();
   private initialized = false;
   private readonly catalogPath: string;
+  private readonly externalCatalogPath: string;
+  private readonly platform: string;
   /** Where packages are extracted; `CONDA_PKGS_DIRS` for every provisioner call. */
   private readonly packagesRoot: string | undefined;
   private readonly revisionsRoot: string;
@@ -541,6 +569,8 @@ export class EnvironmentStore {
     provisionerInstaller?: ProvisionerInstaller,
   ) {
     this.catalogPath = resolve(config.root, "catalog.json");
+    this.externalCatalogPath = resolve(config.root, "external-environments.json");
+    this.platform = config.platform ?? process.platform;
     this.revisionsRoot = resolve(config.root, "revisions");
     this.snapshotsRoot = resolve(config.root, "snapshots");
     this.wheelsRoot = resolve(config.root, "wheels");
@@ -587,6 +617,7 @@ export class EnvironmentStore {
       return {
         available: false,
         enabled: false,
+        external: this.externalCapability,
         languages: [],
         provisioner: null,
         startersReady: false,
@@ -599,6 +630,7 @@ export class EnvironmentStore {
     return {
       available: this.initialized && this.setupState === "ready" && pythonBaseReady,
       enabled: true,
+      external: this.externalCapability,
       languages,
       provisioner: this.setupState === "ready" ? basename(this.provisionerPath) : null,
       startersReady: pythonBaseReady,
@@ -608,12 +640,44 @@ export class EnvironmentStore {
     };
   }
 
+  get externalCapability(): ExternalEnvironmentCapability {
+    if (!this.config.enabled) {
+      return { ...externalEnvironmentSupport(this.platform), reason: "Scientific environments are disabled by configuration", supported: false };
+    }
+    if (!this.initialized) {
+      return { ...externalEnvironmentSupport(this.platform), reason: "The Runner is still starting", supported: false };
+    }
+    const support = externalEnvironmentSupport(this.platform);
+    if (support.supported && !this.externalIsolationAvailable) {
+      return {
+        ...support,
+        readOnlyEnforced: false,
+        reason: "External environments require a usable bubblewrap sandbox on this Runner",
+        supported: false,
+      };
+    }
+    return support;
+  }
+
+  private async commandAvailable(command: string | undefined): Promise<boolean> {
+    if (!command) return false;
+    if (isAbsolute(command)) {
+      return await access(command, constants.X_OK).then(() => true, () => false);
+    }
+    for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+      if (!directory) continue;
+      if (await access(resolve(directory, command), constants.X_OK).then(() => true, () => false)) return true;
+    }
+    return false;
+  }
+
   get setup(): ScientificEnvironmentSetup {
     return {
       allowedChannels: [...this.config.allowedChannels],
       completedAt: this.setupCompletedAt,
       components: structuredClone(this.setupComponents),
       error: this.lastSetupError ?? null,
+      external: this.externalCapability,
       ...(this.lastSetupError ? { lastError: this.lastSetupError } : {}),
       managedProvisioner: !this.config.provisionerPath,
       message: this.starterUpgradeNotice
@@ -669,6 +733,9 @@ export class EnvironmentStore {
     await mkdir(this.revisionsRoot, { recursive: true });
     await mkdir(this.snapshotsRoot, { recursive: true });
     await mkdir(this.wheelsRoot, { recursive: true });
+    this.externalIsolationAvailable = this.platform === "linux"
+      && await this.commandAvailable(this.config.bwrapPath);
+    await this.loadExternalEnvironments();
     if (!this.config.enabled) return void (this.initialized = true);
     await mkdir(resolve(this.config.root, "provisioner", "pkgs"), { recursive: true });
     await this.loadCatalog();
@@ -764,17 +831,406 @@ export class EnvironmentStore {
     return this.catalog.environments.map((environment) => ({ ...environment }));
   }
 
+  /** External environments are usable while the managed base is still installing. */
+  listExternal(): Environment[] {
+    this.assertFeatureEnabled();
+    return this.externalEnvironments.map((environment) => structuredClone(environment));
+  }
+
+  /** What the settings page lists: managed environments when ready, plus external ones. */
+  listAll(): Environment[] {
+    this.assertFeatureEnabled();
+    const managed = this.capability.available
+      ? this.catalog.environments.map((environment) => ({ ...environment }))
+      : [];
+    return [...managed, ...this.externalEnvironments.map((environment) => structuredClone(environment))];
+  }
+
+  isExternalEnvironment(id: string): boolean {
+    return this.externalEnvironments.some((environment) => environment.id === id);
+  }
+
+  getEnvironment(id: string): Environment | undefined {
+    const managed = this.catalog.environments.find((environment) => environment.id === id);
+    if (managed) return { ...managed };
+    const external = this.externalEnvironments.find((environment) => environment.id === id);
+    return external ? structuredClone(external) : undefined;
+  }
+
+  async validateExternal(interpreterPath: string): Promise<ExternalEnvironmentValidationResult> {
+    this.assertExternalAvailable();
+    const key = interpreterPath.trim();
+    const pending = this.pendingExternalValidations.get(key);
+    if (pending) return pending;
+    const operation = probeExternalEnvironment(interpreterPath, {
+      ...(this.config.bwrapPath ? { bwrapPath: this.config.bwrapPath } : {}),
+      platform: this.platform,
+    }).finally(() => {
+      if (this.pendingExternalValidations.get(key) === operation) this.pendingExternalValidations.delete(key);
+    });
+    this.pendingExternalValidations.set(key, operation);
+    return await operation;
+  }
+
+  async createExternal(input: { interpreterPath: string; name: string }): Promise<Environment> {
+    this.assertExternalAvailable();
+    // Probe outside the mutation queue: it may take up to the sandbox timeout,
+    // and the queued section re-checks every invariant before it writes.
+    const validation = await this.validateExternal(input.interpreterPath);
+    return await this.enqueueMutation(() => this.createExternalUnlocked(input, validation));
+  }
+
+  private async createExternalUnlocked(
+    input: { interpreterPath: string; name: string },
+    validation: ExternalEnvironmentValidationResult,
+  ): Promise<Environment> {
+    this.assertExternalAvailable();
+    const name = safeName(input.name, "Environment name");
+    if ([...this.catalog.environments, ...this.externalEnvironments]
+      .some((environment) => environment.name.toLowerCase() === name.toLowerCase())) {
+      throw new Error(`Environment name already exists: ${name}`);
+    }
+    if (validation.status === "invalid") {
+      throw new Error(validation.error ?? "External environment validation failed");
+    }
+    if (!validation.interpreterPath || !validation.pythonVersion || !validation.prefixPath) {
+      throw new Error("External environment validation did not report an interpreter");
+    }
+    if (this.externalEnvironments.some((environment) => environment.external?.interpreterPath === validation.interpreterPath)) {
+      throw new Error(`This interpreter is already registered: ${validation.interpreterPath}`);
+    }
+    const architecture = validation.architecture ?? process.arch;
+    const packages = validation.packages ?? [];
+    const provenanceId = externalEnvironmentProvenanceId(
+      validation.interpreterPath,
+      validation.pythonVersion,
+      validation.platform,
+      architecture,
+      packages,
+    );
+    const createdAt = new Date().toISOString();
+    const details: ExternalEnvironmentDetails = {
+      architecture,
+      inputPath: validation.inputPath,
+      interpreterPath: validation.interpreterPath,
+      prefixPath: validation.prefixPath,
+      platform: validation.platform,
+      provenanceId,
+      pythonVersion: validation.pythonVersion,
+      validation: {
+        checkedAt: validation.checkedAt,
+        packages: validation.packages ?? [],
+        status: validation.status,
+        ...(validation.warning ? { warning: validation.warning } : {}),
+      },
+      installAuthorized: false,
+    };
+    const environment: Environment = {
+      createdAt,
+      currentRevisionId: externalEnvironmentRevisionId(provenanceId),
+      external: details,
+      id: `external-${randomUUID()}`,
+      kind: "external",
+      language: "python",
+      name,
+      status: "ready",
+      updatedAt: createdAt,
+    };
+    this.externalEnvironments.push(environment);
+    try {
+      await this.saveExternalEnvironments();
+    } catch (error) {
+      this.externalEnvironments = this.externalEnvironments.filter((candidate) => candidate.id !== environment.id);
+      throw error;
+    }
+    return structuredClone(environment);
+  }
+
+  async deleteExternal(id: string): Promise<void> {
+    return await this.enqueueMutation(() => this.deleteExternalUnlocked(id));
+  }
+
+  private async deleteExternalUnlocked(id: string): Promise<void> {
+    // Removing a record needs no sandbox. A Runner that lost bwrap must still
+    // let the operator clean up the entries it can no longer execute.
+    this.assertFeatureEnabled();
+    const environment = this.externalEnvironments.find((candidate) => candidate.id === id);
+    if (!environment) throw new Error(`Unknown external environment: ${id}`);
+    this.externalEnvironments = this.externalEnvironments.filter((candidate) => candidate.id !== id);
+    try {
+      await this.saveExternalEnvironments();
+    } catch (error) {
+      this.externalEnvironments.push(environment);
+      throw error;
+    }
+  }
+
+  async setExternalInstallAuthorization(id: string, authorized: boolean): Promise<Environment> {
+    this.assertExternalAvailable();
+    return await this.enqueueMutation(async () => {
+      this.assertExternalAvailable();
+      const environment = this.externalEnvironments.find((candidate) => candidate.id === id);
+      if (!environment?.external) throw new Error(`Unknown external environment: ${id}`);
+      const previousAuthorized = environment.external.installAuthorized;
+      const previousUpdatedAt = environment.updatedAt;
+      environment.external.installAuthorized = authorized;
+      environment.updatedAt = new Date().toISOString();
+      try {
+        await this.saveExternalEnvironments();
+      } catch (error) {
+        // The API reports the failure, so the process must not keep an
+        // authorization the caller was told did not save.
+        environment.external.installAuthorized = previousAuthorized;
+        environment.updatedAt = previousUpdatedAt;
+        throw error;
+      }
+      return structuredClone(environment);
+    });
+  }
+
+  private async installExternalUnlocked(
+    id: string,
+    packages: string[],
+    manager: EnvironmentPackageManager,
+    indexUrl?: string,
+  ): Promise<EnvironmentRevision> {
+    this.assertExternalAvailable();
+    const environment = this.requiredEnvironment(id);
+    const details = environment.external;
+    if (!details) throw new Error(`Environment ${id} is not an external environment`);
+    if (!details.installAuthorized) {
+      throw new Error("Package installation is not authorized for this external environment; enable it in settings");
+    }
+    if (manager !== "pip") throw new Error("External environments support pip installs only");
+    if (packages.some(isLocalWheelPath)) {
+      throw new Error("External environments cannot install workspace wheel files; install them in the environment itself");
+    }
+    const inputs = uniqueSorted(packages.map(safePackage));
+    if (!inputs.length) throw new Error("At least one package is required");
+    const normalizedIndexUrl = normalizePipIndexUrl(indexUrl ?? (process.env.SCIENCE_AGENT_PYPI_INDEX?.trim()
+      || externalUrl("package_indexes.pypi_simple")));
+    const before = details.validation.packages;
+    const pipArguments = ["-I", "-m", "pip", "install", "--disable-pip-version-check", "--no-input"];
+    if (this.config.packageCacheDir) {
+      pipArguments.push("--no-index", "--find-links", this.config.packageCacheDir);
+    } else {
+      pipArguments.push("--index-url", normalizedIndexUrl);
+    }
+    // pip runs on the host and executes third-party build backends for source
+    // distributions, so the child gets the shared allowlist — never the
+    // Runner's whole environment, whose credentials include the API token.
+    const proxyEnvironment = proxyProcessEnvironment(this.networkProxy);
+    const pipEnvironment: NodeJS.ProcessEnv = {};
+    for (const name of ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY"]) {
+      const value = proxyEnvironment[name];
+      if (value !== undefined) pipEnvironment[name] = value;
+    }
+    pipEnvironment.PIP_DEFAULT_TIMEOUT = process.env.PIP_DEFAULT_TIMEOUT || "20";
+    pipEnvironment.PIP_RETRIES = process.env.PIP_RETRIES || "1";
+    const childEnvironment = externalHostEnvironment(details.prefixPath, pipEnvironment);
+    const runPip = async (arguments_: string[], timeout = 300_000): Promise<void> => {
+      try {
+        await execFileAsync(details.interpreterPath, arguments_, {
+          encoding: "utf8",
+          env: childEnvironment,
+          killSignal: "SIGTERM",
+          maxBuffer: 8 * 1024 * 1024,
+          timeout,
+        });
+      } catch (error) {
+        const detail = error as { killed?: unknown; stderr?: unknown };
+        if (detail.killed) throw new Error(`pip install timed out after ${timeout / 1000}s`);
+        const stderr = typeof detail.stderr === "string" ? detail.stderr.trim() : "";
+        throw new Error(stderr || (error instanceof Error ? error.message : String(error)));
+      }
+    };
+    const installed = [...inputs];
+    // pip reaches a SOCKS route through its own urllib3/requests stack, which
+    // needs PySocks inside the external environment. Bootstrapping it with pip
+    // is circular — pip cannot reach the index over SOCKS before it exists —
+    // and the platform does not own this prefix to provision it another way.
+    if (!this.config.packageCacheDir) {
+      const socksRouted = [childEnvironment.all_proxy, childEnvironment.ALL_PROXY]
+        .find((value) => typeof value === "string" && value.startsWith("socks5:"));
+      if (socksRouted) {
+        const hasSocks = await execFileAsync(details.interpreterPath, ["-I", "-c", "import socks"], {
+          encoding: "utf8",
+          env: childEnvironment,
+          killSignal: "SIGTERM",
+          maxBuffer: 1024 * 1024,
+          timeout: 30_000,
+        }).then(() => true, () => false);
+        if (!hasSocks) {
+          throw new Error("External environments cannot install through a SOCKS proxy until PySocks is installed inside the environment; install PySocks there, or configure an HTTP proxy, and retry");
+        }
+      }
+    }
+    try {
+      await runPip([...pipArguments, ...installed]);
+    } catch (error) {
+      // pip may have written before failing; record the attempt rather than
+      // leaving an inventory that no longer matches what the user asked for.
+      details.installAudit = [...(details.installAudit ?? []), {
+        after: [],
+        at: new Date().toISOString(),
+        before,
+        error: error instanceof Error ? error.message : String(error),
+        packages: inputs,
+      }].slice(-20);
+      environment.updatedAt = new Date().toISOString();
+      await this.saveExternalEnvironments();
+      throw error;
+    }
+    let inventory: Awaited<ReturnType<typeof externalEnvironmentInventory>>;
+    try {
+      inventory = await externalEnvironmentInventory({
+        inputPath: details.inputPath,
+        interpreterPath: details.interpreterPath,
+        platform: details.platform,
+        prefixPath: details.prefixPath,
+      });
+    } catch (error) {
+      // pip wrote even though the probe could not describe the result; record
+      // the divergence instead of keeping an inventory that no longer matches.
+      details.installAudit = [...(details.installAudit ?? []), {
+        after: [],
+        at: new Date().toISOString(),
+        before,
+        error: error instanceof Error ? error.message : String(error),
+        packages: inputs,
+      }].slice(-20);
+      environment.updatedAt = new Date().toISOString();
+      await this.saveExternalEnvironments();
+      throw error;
+    }
+    details.architecture = inventory.architecture;
+    details.pythonVersion = inventory.pythonVersion;
+    details.provenanceId = externalEnvironmentProvenanceId(
+      details.interpreterPath,
+      details.pythonVersion,
+      details.platform,
+      details.architecture,
+      inventory.packages,
+    );
+    details.validation = {
+      checkedAt: new Date().toISOString(),
+      packages: inventory.packages,
+      status: details.validation.status,
+      ...(details.validation.warning ? { warning: details.validation.warning } : {}),
+    };
+    details.installAudit = [...(details.installAudit ?? []), {
+      after: inventory.packages,
+      at: new Date().toISOString(),
+      before,
+      packages: inputs,
+    }].slice(-20);
+    environment.currentRevisionId = externalEnvironmentRevisionId(details.provenanceId);
+    environment.updatedAt = new Date().toISOString();
+    await this.saveExternalEnvironments();
+    return this.externalRuntime(environment).revision;
+  }
+
+  private assertExternalRuntimeUsable(environment: Environment): void {
+    const interpreterPath = environment.external?.interpreterPath;
+    if (!interpreterPath) throw new Error(`External environment ${environment.id} has no interpreter details`);
+    try {
+      accessSync(interpreterPath, constants.X_OK);
+    } catch {
+      throw new Error(
+        `External environment ${environment.id} is stale: ${interpreterPath} is missing or not executable; revalidate it in settings`,
+      );
+    }
+  }
+
+  private externalRuntime(environment: Environment): EnvironmentRuntime {
+    const details = environment.external;
+    if (!details) throw new Error(`External environment ${environment.id} has no interpreter details`);
+    if (environment.status && environment.status !== "ready") {
+      throw new Error(`Environment ${environment.id} is ${environment.status}; revalidate it before execution`);
+    }
+    return {
+      environment: structuredClone(environment),
+      interpreterPath: details.interpreterPath,
+      prefixPath: details.prefixPath,
+      // Authorized installs run outside the sandbox; execution always mounts
+      // the user's environment read-only so ordinary code cannot rewrite the
+      // interpreter that the next install executes on the host.
+      writable: false,
+      revision: {
+        channels: [],
+        createdAt: environment.createdAt,
+        environmentId: environment.id,
+        id: environment.currentRevisionId,
+        language: "python",
+        languageVersion: details.pythonVersion,
+        packages: details.validation.packages.map((item) => `${item.name} ${item.version}`),
+        packageSpecHash: details.provenanceId,
+        platform: details.platform,
+        provisioner: "external",
+        runnerVersion: this.config.runnerVersion,
+        snapshot: externalEnvironmentSnapshotRef(details),
+      },
+    };
+  }
+
+  private assertFeatureEnabled(): void {
+    if (!this.config.enabled) throw new Error("Scientific environments are disabled by configuration");
+    if (!this.initialized) throw new Error("Scientific environments are unavailable until the Runner finishes starting");
+  }
+
+  private assertExternalAvailable(): void {
+    this.assertFeatureEnabled();
+    const support = this.externalCapability;
+    if (!support.supported) throw new Error(support.reason ?? "External environments are not supported on this Runner");
+  }
+
+  private async loadExternalEnvironments(): Promise<void> {
+    try {
+      const parsed = JSON.parse(await readFile(this.externalCatalogPath, "utf8")) as {
+        environments?: unknown;
+        version?: unknown;
+      };
+      if (parsed.version !== EXTERNAL_CATALOG_VERSION || !Array.isArray(parsed.environments)) {
+        throw new Error("External environment catalog has an unsupported format");
+      }
+      const environments = parsed.environments as Environment[];
+      if (environments.some((environment) => environment?.kind !== "external" || !environment.external?.interpreterPath)) {
+        throw new Error("External environment catalog contains a record without interpreter details");
+      }
+      this.externalEnvironments = environments;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      this.externalEnvironments = [];
+    }
+  }
+
+  private async saveExternalEnvironments(): Promise<void> {
+    const temporary = `${this.externalCatalogPath}.${process.pid}.${randomUUID()}.tmp`;
+    await writeFile(temporary, `${JSON.stringify({
+      environments: this.externalEnvironments,
+      version: EXTERNAL_CATALOG_VERSION,
+    }, null, 2)}\n`, { mode: 0o600 });
+    await renameReplace(temporary, this.externalCatalogPath);
+  }
+
   listRevisions(): EnvironmentRevision[] {
-    this.assertAvailable();
-    return this.catalog.revisions.map((revision) => ({ ...revision }));
+    this.assertFeatureEnabled();
+    const managed = this.capability.available
+      ? this.catalog.revisions.map((revision) => ({ ...revision }))
+      : [];
+    return [...managed, ...this.externalEnvironments.map((environment) => this.externalRuntime(environment).revision)];
   }
 
   getRevision(id: string): EnvironmentRevision | undefined {
     const revision = this.catalog.revisions.find((candidate) => candidate.id === id);
-    return revision ? { ...revision } : undefined;
+    if (revision) return { ...revision };
+    const external = this.externalEnvironments.find((environment) => environment.currentRevisionId === id);
+    return external ? this.externalRuntime(external).revision : undefined;
   }
 
   async snapshotBytes(revisionId: string): Promise<Buffer> {
+    const external = this.externalEnvironments.find((environment) => environment.currentRevisionId === revisionId);
+    if (external?.external) return externalEnvironmentSnapshot(external.external);
     const revision = this.requiredRevision(revisionId);
     const content = await readFile(resolve(this.snapshotsRoot, `${revision.id}.json`));
     if (createHash("sha256").update(content).digest("hex") !== revision.snapshot.hash) {
@@ -783,7 +1239,47 @@ export class EnvironmentStore {
     return content;
   }
 
+  isExternalRevision(revisionId: string): boolean {
+    return this.externalEnvironments.some((environment) => environment.currentRevisionId === revisionId);
+  }
+
+  /**
+   * Resolve a request's revision without deciding that an unavailable managed
+   * starter is a reason to fall back to host Python. External revisions resolve
+   * on their own; an unknown non-system revision fails loudly.
+   */
+  resolveRuntimeForRequest(
+    revisionId: string | undefined,
+    language: ScientificLanguage,
+  ): EnvironmentRuntime | undefined {
+    if (revisionId) {
+      const external = this.externalEnvironments.find((environment) => environment.currentRevisionId === revisionId);
+      if (external) {
+        this.assertExternalAvailable();
+        if (language !== "python") throw new Error(`External environment ${external.id} is Python-only`);
+        this.assertExternalRuntimeUsable(external);
+        return this.externalRuntime(external);
+      }
+    }
+    if (this.capability.available) return this.resolveRuntimeUnchecked(revisionId, language);
+    if (revisionId && !revisionId.startsWith("system-")) {
+      throw new Error(`Environment revision ${revisionId} is unavailable because managed environments are not ready`);
+    }
+    return undefined;
+  }
+
   resolveRuntime(revisionId: string | undefined, language: ScientificLanguage): EnvironmentRuntime {
+    if (revisionId) {
+      const external = this.externalEnvironments.find((environment) => environment.currentRevisionId === revisionId);
+      if (external) {
+        this.assertExternalAvailable();
+        this.assertExternalRuntimeUsable(external);
+        if (language !== "python") {
+          throw new Error(`External environment ${external.id} is Python-only`);
+        }
+        return this.externalRuntime(external);
+      }
+    }
     this.assertAvailable();
     return this.resolveRuntimeUnchecked(revisionId, language);
   }
@@ -791,8 +1287,14 @@ export class EnvironmentStore {
   /** Resolve the latest state after obtaining the lease, never before a queued update. */
   async withRuntime<T>(environmentId: string, operation: (runtime: EnvironmentRuntime) => Promise<T>): Promise<T> {
     return this.runtimeAccess.run(environmentId, false, async () => {
-      this.assertAvailable();
       const environment = this.requiredEnvironment(environmentId);
+      // External environments do not depend on the managed starter being ready.
+      if (environment.kind === "external") {
+        this.assertExternalAvailable();
+        this.assertExternalRuntimeUsable(environment);
+        return operation(this.externalRuntime(environment));
+      }
+      this.assertAvailable();
       return operation(this.resolveRuntimeUnchecked(environment.currentRevisionId, environment.language));
     });
   }
@@ -827,7 +1329,8 @@ export class EnvironmentStore {
   private async createTaskUnlocked(name: string, language: ScientificLanguage, baseEnvironmentId?: string): Promise<Environment> {
     this.assertAvailable();
     const normalizedName = safeName(name, "Environment name");
-    if (this.catalog.environments.some((environment) => environment.name.toLowerCase() === normalizedName.toLowerCase())) {
+    if ([...this.catalog.environments, ...this.externalEnvironments]
+      .some((environment) => environment.name.toLowerCase() === normalizedName.toLowerCase())) {
       throw new Error(`Environment name already exists: ${normalizedName}`);
     }
     const defaultBaseId = `starter-${language}`;
@@ -892,6 +1395,7 @@ export class EnvironmentStore {
     this.assertAvailable();
     const environment = this.requiredEnvironment(id);
     if (environment.kind === "starter") throw new Error("Starter environments cannot be deleted");
+    if (environment.kind === "external") throw new Error("External environments must be deleted through external environment management");
     const previousCatalog = structuredClone(this.catalog);
     this.catalog.environments = this.catalog.environments.filter((candidate) => candidate.id !== id);
     // Removing an executable prefix must not erase the revisions used by past runs.
@@ -926,9 +1430,11 @@ export class EnvironmentStore {
     workspaceRoot?: string,
     indexUrl?: string,
   ): Promise<EnvironmentRevision> {
-    this.assertAvailable();
     const environment = this.requiredEnvironment(id);
     if (environment.kind === "starter") throw new Error("Starter environments are read-only; create a task environment first");
+    // External installs do not depend on the managed starter being ready.
+    if (environment.kind === "external") return await this.installExternalUnlocked(id, packages, manager, indexUrl);
+    this.assertAvailable();
     if (!["bioconductor", "conda", "cran", "pip"].includes(manager)) {
       throw new Error(`Unsupported environment package manager: ${String(manager)}`);
     }
@@ -1050,6 +1556,7 @@ export class EnvironmentStore {
     this.assertAvailable();
     const environment = this.requiredEnvironment(id);
     if (environment.kind === "starter") throw new Error("Starter environments are read-only; create a task environment first");
+    if (environment.kind === "external") throw new Error("External environments are read-only; authorized installs arrive in a later release");
     const normalizedPackages = uniqueSorted(packages.map(safePackage));
     if (!normalizedPackages.length) throw new Error("At least one package is required");
     const previousRevision = this.currentRevision(id);
@@ -1297,7 +1804,8 @@ export class EnvironmentStore {
   }
 
   private requiredEnvironment(id: string): Environment {
-    const environment = this.catalog.environments.find((candidate) => candidate.id === id);
+    const environment = this.catalog.environments.find((candidate) => candidate.id === id)
+      ?? this.externalEnvironments.find((candidate) => candidate.id === id);
     if (!environment) throw new Error(`Unknown scientific environment: ${id}`);
     return environment;
   }

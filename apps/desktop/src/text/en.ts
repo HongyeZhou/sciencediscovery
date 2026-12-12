@@ -395,6 +395,12 @@ export const EN: Text = {
     collapseSidebar: "Collapse sidebar",
     expandSidebar: "Show sidebar",
     renameHint: "Double-click to rename",
+    /** A Session row's own unfinished run; the server already picked one. */
+    runStatus: {
+      blocked: "Waiting for approval",
+      queued: "Queued",
+      running: "Running",
+    },
   },
 
   sessionBar: {
@@ -413,6 +419,26 @@ export const EN: Text = {
     confirm: "Confirm",
     cancel: "Cancel",
     export: "Export",
+  },
+
+  projectFolders: {
+    /** The folder choice in the new-Project dialog. */
+    localFolder: "Local folder (optional)",
+    choose: "Choose a local folder",
+    change: "Change folder",
+    useManaged: "Use the app workspace instead",
+    notChosen: "Not chosen — the Session workspace stays in the app data directory",
+    hint: "When you choose one, this Project's Sessions read and write directly in that folder, and products land there too. Deleting the Project or a Session never deletes any file in the folder. Commands run on Windows have no operating-system sandbox isolation, so only choose a folder you trust.",
+    externalBadge: "External folder",
+    badgeHint: "This Project's Session workspace is the local folder you chose",
+    open: "Open containing folder",
+    reassign: "Choose another folder",
+    missing: (name: string) => `The external folder for "${name}" no longer exists or cannot be reached. Choose another folder; the app will not silently create an empty one.`,
+    reassigned: (name: string) => `The folder for "${name}" was updated.`,
+    noFolder: (name: string) => `"${name}" has no external folder recorded.`,
+    notAuthorized: "The app has not been granted access to this folder; choose it again to confirm.",
+    noShell: "This surface cannot reach the local file manager. Use the desktop app.",
+    unopenable: "The folder could not be opened.",
   },
 
   trajectory: {
@@ -510,6 +536,8 @@ export const EN: Text = {
       duration: "Duration",
       request: "Request",
       messages: "Messages",
+      mergedMessages: "Messages merged",
+      prunedResults: "Tool results pruned",
       tools: "Tool definitions",
       rows: "New content",
       snapshot: "This request's complete snapshot",
@@ -587,6 +615,13 @@ export const EN: Text = {
     /** Shown under an Idea Tree token, which asks for a research task rather
      *  than a design goal. */
     ideaTreePlaceholder: "Describe the question to research and how to judge it",
+    /** #2139: the effective thinking pair of the conversation, above the model list. */
+    thinkingEffective: (mode: string, effort: string | undefined, source: string) =>
+      `Thinking: ${mode}${effort === undefined ? "" : ` · ${effort}`} (${source})`,
+    thinkingHint: "The next run of this conversation uses this thinking setting; following the provider default sends no thinking field. The model's own default is configured in Settings › Models.",
+    /** #2139: shown instead of the pair when the endpoint cannot express thinking
+     *  at all, so no field of it goes on the wire. */
+    thinkingUnsent: "Thinking: not sent (this endpoint has no thinking control)",
     /** Beside the disabled send button while the draft is only an Idea Tree
      *  command: the command without a task cannot start a research (#1631). */
     ideaTreeTaskMissing: "Add the research task to send: a bare Idea Tree command cannot start a research.",
@@ -611,12 +646,21 @@ export const EN: Text = {
     ideaTree: "idea-tree",
     experts: "Experts",
     expertsNone: "None",
+    environment: "Scientific environment",
+    environmentFollowGlobal: "Follow global",
+    environmentSettingsFailed: "Could not read the Session environment setting.",
+    environmentMissing: "This environment is no longer available",
+    environmentMissingHint: "The external environment this Session was pinned to is no longer listed. Choose another one, or follow the global default.",
+    environmentManaged: "Managed environment",
+    environmentHint: "Applies to subsequent executions only; switching ends the current persistent kernel.",
+    environmentLoadFailed: "The environment list could not be read.",
+    environmentNone: "No external environment is available",
     expertsHint: "Bind a personal expert to this conversation.",
     expertsBindingHint: "Binding applies this role's instructions to the main agent; the external runtime starts only when work is delegated explicitly with the Specialist's ID.",
     expertsDisabled: "Disabled",
     boundExpertDisabledHint: "Disabled for new selections; this session keeps its binding. Choose None to stop using it in subsequent turns.",
     expertsBoundUnavailable: "Expert bound (unavailable)",
-    boundExpertUnavailableHint: "This session still holds an expert binding, but its name or availability cannot be read right now. Check or clear it in Settings → Experts; this is not treated as unbound.",
+    boundExpertUnavailableHint: "This session still holds an expert binding, but its name or availability cannot be read right now. Check or clear it in Specialists in the left rail; this is not treated as unbound.",
     expertsSearch: "Search by name",
     expertsEmpty: "No matching experts.",
     expertsLoading: "Loading experts…",
@@ -625,6 +669,8 @@ export const EN: Text = {
     permission: "Ask for approval",
     permissionMode: "Permission mode",
     permissionAskDesc: "Always ask before editing external files or using the internet",
+    permissionAuto: "Auto approve",
+    permissionAutoDesc: "Read-only actions run without asking; everything else still asks",
     permissionFull: "Full access",
     permissionFullDesc: "Access the internet and any file on your computer without restriction",
     /** The pill stays usable during a run (#1330): the switch applies to the
@@ -969,6 +1015,9 @@ export const EN: Text = {
      *  card; the transcript still has to say what was opened. */
     sandboxNetworkAuthorized: ({ hosts, purpose, runner }: { hosts: string; purpose: string; runner: string }) =>
       `Full access auto-approved sandbox network access for this execution on ${runner}: ${hosts}. Purpose: ${purpose}. Scope: this execution only.`,
+    autoApprovedCount: (count: number) =>
+      `Auto approve allowed ${count} action${count === 1 ? "" : "s"} without a card`,
+    autoApprovedDetail: ({ action, reason }: { action: string; reason: string }) => `${action}: ${reason}`,
     /** Updates the live run sent that could not be read. The run carried on
      *  without them, so the turn may be missing a part. Deliberately plain
      *  language: no protocol or format names reach the user. */
@@ -1149,7 +1198,7 @@ export const EN: Text = {
       },
       settings: {
         title: "Settings",
-        body: "“Settings” in the narrow left rail opens the configuration panel: models, Skills, MCP servers, specialists and networking all live there, and every change applies at once — there is nothing to save.",
+        body: "“Skills”, “MCP” and “Specialists” are their own entries in the narrow left rail; “Settings” opens the rest of the configuration panel (models, networking, …), and every change applies at once — there is nothing to save.",
       },
       panel: {
         title: "The right panel",
@@ -1307,6 +1356,12 @@ export const EN: Text = {
       "The wait ran out, this request no longer grants anything, and the action did not run. The card stays as a record of what was asked.",
     waitUnlimited: "This run waits for your answer with no time limit.",
     waitLimited: (seconds: number) => `This run waits at most ${seconds} s; after that the action does not run.`,
+    /** On the card's own question, when it is not the first ask of the turn: the
+     *  same capability asked twice reads as one request, not two strangers. */
+    requestCount: (count: number) => `Request ${count}: `,
+    /** The refusals this turn already made, folded into one line. A decided card
+     *  used to vanish, so the next ask looked like the first one (#1599). */
+    refusedThisTurn: (count: number) => `Refused this turn (${count} request${count === 1 ? "" : "s"})`,
     actions: {
       artifact_download: "Download an artifact",
       code: "Run local code",
@@ -1543,6 +1598,41 @@ export const EN: Text = {
       refreshing: "Reading…",
       saving: "Saving…",
       providerSource: "Provider response",
+      /** #2139: the per-model thinking default, its effective value and source. */
+      thinking: {
+        title: "Thinking",
+        mode: "Thinking mode",
+        effort: "Thinking effort",
+        modes: {
+          auto: "Provider default (inherit)",
+          disabled: "Off",
+          enabled: "On",
+        },
+        modeHint: "This model's own default. It applies to every run that has no more specific session setting.",
+        effortHint: "Used only while thinking is on. The value is the provider's own string and is sent untranslated.",
+        unsupported: "This endpoint declares no thinking control: no thinking field is sent to the provider. A saved mode or effort is kept but unused — it applies again on an endpoint that supports thinking.",
+        mismatch: (saved: string) => `Saved ${saved} is not accepted by this endpoint: the run would use a supported value instead. Choose another value, or follow the provider default.`,
+        reset: "Follow the provider default",
+        saveFailed: "Could not save the thinking setting. Try again.",
+        effective: (mode: string, effort: string | undefined) => effort === undefined ? `Effective: ${mode}` : `Effective: ${mode} · ${effort}`,
+        source: {
+          endpoint: "not sent by this endpoint",
+          model: "model default",
+          provider: "provider default",
+          session: "session setting",
+          settings: "project or deployment setting",
+        },
+      },
+      /** #2368: the provider card's heading, its credential state and its
+       *  newest probe. The model rows inside keep the per-model actions. */
+      modelCount: (count: number) => `${count} ${count === 1 ? "model" : "models"}`,
+      tokenSaved: "API key saved",
+      tokenMissing: "API key missing",
+      tokenOptional: "API key optional",
+      providerEmpty: "No models under this provider yet.",
+      standalone: "Standalone",
+      /** The heading of a profile whose provider record is gone. */
+      standaloneHint: "This model has no provider record; its actions still work.",
     },
     skills: {
       detail: "Details",
@@ -1835,6 +1925,10 @@ export const EN: Text = {
         modeNone: "No network",
         modeAllowlist: "Domain allowlist",
         modeOpen: "Open network",
+        /** #2427 CF-T1: the confirmation's own button. The title above it
+         *  already says Open network, so the button answers Confirm rather
+         *  than repeating the choice. */
+        modeOpenAccept: "Confirm",
         modeOpenWarning:
           "Open network lets any code in the sandbox reach any address, keeping only private-network filtering. Continue?",
         /** Why the mode pills cannot be pressed right now. Shown under them
@@ -2516,6 +2610,35 @@ export const EN: Text = {
           install: "Install",
           revision: "Version",
           noSnapshot: "No package snapshot available.",
+          externalAdd: "Add existing environment",
+          externalTitle: "Add existing environment",
+          externalHint: "Use a venv or conda environment that already exists on this machine. It is mounted read-only; the platform does not write to it.",
+          externalPath: "Interpreter path",
+          externalPathHint: "Enter the interpreter's absolute path, for example …/bin/python, or the environment root.",
+          externalValidate: "Validate",
+          externalValidating: "Validating…",
+          externalValidationRequired: "Validate the interpreter first.",
+          externalVersion: "Python version",
+          externalInterpreter: "Interpreter",
+          externalPackages: "Installed packages",
+          externalNoPackages: "No packages were reported.",
+          externalValid: "Available",
+          externalWarning: "Available (with a warning)",
+          externalInvalid: "Unavailable",
+          externalReadOnly: "External · read-only",
+          externalDefault: "Default",
+          externalUnavailable: "External environments are unavailable",
+          externalAuthorize: "Allow package installation",
+          externalAuthorized: "External · installs allowed",
+          externalAuthorizeTitle: "Allow package installation into this environment?",
+          externalAuthorizeBody: "The platform runs pip, package build backends and the post-install inventory directly on your machine, and writes into your environment; it may upgrade, overwrite or conflict with existing packages. Turning it off stops further writes.",
+          externalAuthorizeHint: "Read-only by default; only an explicit authorization lets platform installs write here.",
+          externalSetDefault: "Set as default",
+          externalClearDefault: "Clear default",
+          externalRemoveTitle: "Remove external environment?",
+          externalRemoveBody: "This removes only the record. Your Python environment on disk is not deleted or modified.",
+          externalCreate: "Save",
+          externalCreating: "Saving…",
           sources: "Global package sources",
           sourcesHint: "Package download sources shared by all Runners for later initialization and installation. Installed packages stay unchanged.",
           conda: "Conda source",
@@ -2671,8 +2794,6 @@ export const EN: Text = {
     },
     empty: "No artifacts yet.",
     filesEmpty: "No files in the workspace yet.",
-    unopenedArtifacts: "No artifact is open yet.",
-    unopenedFiles: "No file is open yet.",
     /** The heading over the open Session's group of artifacts. */
     currentSession: "Current session",
     /** The heading of a group whose Session the app has no title for. */
@@ -3257,7 +3378,7 @@ export const EN: Text = {
     archivedBackToSessions: "Back to session management",
     archivedComposer: "An archived session cannot send messages. Restore it to continue.",
     draftNotSent: "The message was not sent: the conversation changed, and the text already in the composer was left untouched.",
-    archiveBlockedByRun: "This session is running. Wait for it to finish before archiving or restoring.",
+    archiveBlockedByRun: "This session still has an unfinished run (running, waiting for approval, or queued). Wait for it to finish or stop before archiving or restoring.",
     archiveTearsDownKernel: "Archiving stops the scientific kernels it is running, and memory not yet on disk does not come back with it.",
     deleteProjectWarning: (name: string) =>
       `Deleting the project "${name}" also removes its sessions, their workspaces and their artifacts, and cannot be undone.`,
@@ -3372,6 +3493,11 @@ export const EN: Text = {
       followUp: "Add details",
       refresh: "Refresh progress",
       result: "Result",
+      notes: "Updates",
+      notesExpand: "Show full text",
+      notesCollapse: "Show less",
+      notesTruncated: "Earlier updates are on GitHub",
+      issue: "View progress on GitHub",
       status: {
         submitted: "Submitted",
         received: "Received",

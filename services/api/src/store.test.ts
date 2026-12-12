@@ -314,7 +314,7 @@ interface PersistedCatalog {
   reviewerSpecialistDefaultOnMigrated?: boolean;
   subagents: Array<Record<string, unknown>>;
   sessions: Array<{
-    approvalMode: "always_allow" | "ask_for_dangerous";
+    approvalMode: "always_allow" | "ask_for_dangerous" | "auto";
     id: string;
     modelId?: string;
     permissionEpochId: string;
@@ -345,6 +345,33 @@ test("remote environment audit revisions never replace the local catalog or disa
   for (const id of ["rev-local", "rev-local-next", "rev-remote"]) {
     assert.ok(store.listEnvironmentRevisions().some((entry) => entry.id === id));
   }
+});
+
+test("default external environment only accepts external records and clears when it disappears", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `default-external-${Date.now()}-${process.pid}`);
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const now = new Date().toISOString();
+  const managed = { createdAt: now, currentRevisionId: "rev-local", id: "starter-python", kind: "starter", language: "python", name: "base", updatedAt: now } as Environment;
+  const external = {
+    createdAt: now, currentRevisionId: "external-rev-1", id: "external-1", kind: "external",
+    language: "python", name: "sci", status: "ready", updatedAt: now,
+  } as Environment;
+  await store.replaceScientificEnvironmentCatalog([managed, external], []);
+
+  await store.setDefaultExternalEnvironmentId("external-1");
+  assert.equal(store.getDefaultExternalEnvironmentId(), "external-1");
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getDefaultExternalEnvironmentId(), "external-1", "the default survives a restart");
+  await assert.rejects(
+    () => store.setDefaultExternalEnvironmentId("starter-python"),
+    /must be an external environment/,
+  );
+
+  await store.replaceScientificEnvironmentCatalog([managed], []);
+  assert.equal(store.getDefaultExternalEnvironmentId(), undefined, "a removed environment cannot stay the default");
 });
 
 test("server-generated Artifacts reject non-server versions with the same logical name", async (context) => {
@@ -2873,6 +2900,7 @@ test("SessionStore migrates legacy runtime settings once and preserves effective
       plugins: "unset",
       enabledConnectorIds: "session",
       enabledSkillLibraries: "unset",
+      externalEnvironmentId: "unset",
       enabledSkillIds: "unset",
       ideaTreeOverride: "unset",
       modelId: "session",
@@ -3003,6 +3031,7 @@ test("SessionStore resolves and persists hierarchical runtime settings", async (
       plugins: "unset",
       enabledConnectorIds: "project",
       enabledSkillLibraries: "unset",
+      externalEnvironmentId: "unset",
       enabledSkillIds: "project",
       ideaTreeOverride: "unset",
       modelId: "project",
@@ -4758,7 +4787,11 @@ test("SessionStore gates privileged actions with Session-scoped matching grants 
   const sameKeyPending = await store.requestPermission(first.id, "code", "workspace-code", "Run shell code");
   assert.equal(sameKeyPending.allowed, false);
   if (sameKeyPending.allowed) throw new Error("Expected an independent pending request");
-  assert.notEqual(sameKeyPending.request.id, pending.request.id, "concurrent actions are reviewed independently");
+  // Two asks for one capability are two records, and each is decided on its own.
+  // A refusal still stays in force for the rest of the turn; that is the governance
+  // runtime’s rule (#1599, packages/governance/src/permission-runtime.ts), not
+  // this store rewriting the request it was not asked about.
+  assert.notEqual(sameKeyPending.request.id, pending.request.id);
   const differentKeyPending = await store.requestPermission(first.id, "connector", "pubmed", "Query PubMed");
   assert.equal(differentKeyPending.allowed, false);
   if (differentKeyPending.allowed) throw new Error("Expected an independent connector request");
@@ -4803,7 +4836,7 @@ test("SessionStore gates privileged actions with Session-scoped matching grants 
   assert.equal(relatedLookup.allowed, true, "matching grants use connector and tool identity, not one accession");
 });
 
-test("SessionStore allow-once leaves matching pending siblings independently decidable", async (context) => {
+test("an allow-once decision covers only the request it was made for", async (context) => {
   const tempRoot = resolve(process.cwd(), ".tmp", `catalog-once-siblings-${Date.now()}-${process.pid}`);
   await mkdir(tempRoot, { recursive: true });
   context.after(() => rm(tempRoot, { force: true, recursive: true }));
@@ -4859,7 +4892,7 @@ test("SessionStore allow-once leaves matching pending siblings independently dec
   assert.equal(decision.resolvedRequests.length, 1);
   assert.equal(decision.request.state, "allowed");
   const stillPending = store.getPermissionRequest(sibling.request.id);
-  assert.equal(stillPending?.state, "pending", "Once must not change a live sibling request");
+  assert.equal(stillPending?.state, "pending", "Allow once answers one ask, not the sibling asking the same capability");
   assert.equal(stillPending?.decidedAt, undefined);
   assert.equal(stillPending?.permissionAuthorizationId, undefined);
   const siblingDecision = await store.decidePermissionRequest(sibling.request.id, "allow_once");
@@ -4869,6 +4902,22 @@ test("SessionStore allow-once leaves matching pending siblings independently dec
   assert.equal(store.listPermissionGrants().length, 0);
   assert.equal(store.getPermissionRequest(differentKey.request.id)?.state, "pending");
   assert.equal(store.getPermissionRequest(differentSession.request.id)?.state, "pending");
+  // Refusing is recorded here as this request's own answer, and the record it
+  // leaves is a `user_deny` authorization, not a grant: nothing becomes reusable
+  // by saying no. The part that reads as "for the rest of the turn" is not this
+  // layer's — `packages/governance/src/permission-runtime.ts` refuses later asks
+  // for the same capability without emitting another request, and
+  // `permission-runtime.test.ts` pins that. This case pins what a refusal does to
+  // the store: one record, no sibling rewritten, no grant.
+  const refused = await store.requestPermission(session.id, "code", "workspace-code", "Write the notes file");
+  if (refused.allowed) throw new Error("Expected a pending request to refuse");
+  const refusal = await store.decidePermissionRequest(refused.request.id, "deny");
+  assert.equal(refusal.request.state, "denied");
+  assert.equal(refusal.request.decision, "denied");
+  assert.equal(refusal.authorization.source, "user_deny");
+  assert.equal(refusal.grant, undefined);
+  assert.equal(refusal.authorizations.length, 1, "a refusal authorizes only the ask it answers");
+  assert.equal(store.listPermissionGrants().length, 0, "a refusal creates no grant");
 });
 
 test("SessionStore always-allow bypasses permission cards without leaving reusable grants", async (context) => {
@@ -6632,4 +6681,145 @@ test("reorderSessionRunQueue rewrites the queue's order and refuses lists that l
     finalList.length,
     "queueOrder stayed unique through every rewrite",
   );
+});
+
+test("a managed credits model follows the provider rotation instead of a per-model token", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `managed-credits-${Date.now()}-${process.pid}`);
+  await mkdir(tempRoot, { recursive: true });
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  installApiTestModelCatalog();
+  const accounts = "https://accounts.example.test";
+
+  // A catalog written before the gateway URL was known: the profile owns a
+  // token that used to shadow the provider and never follow the rotation.
+  const legacy = new SessionStore(tempRoot);
+  await legacy.load();
+  const provider = await legacy.createProvider({
+    apiProtocol: "openai-chat-completions",
+    baseUrl: `${accounts}/v1`,
+    name: "Renamed credits",
+    apiToken: "account-1",
+  });
+  const model = await legacy.materializeProviderModel(provider.id, "deepseek-v4.1-flash-1017");
+  await legacy.updateModel(model.id, {
+    apiProtocol: model.apiProtocol,
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: model.name,
+    apiToken: "stale-model-key",
+  });
+  assert.equal(legacy.getModelApiToken(model.id), "stale-model-key", "the legacy catalog really held a profile copy");
+  assert.equal(legacy.isManagedCreditsModel(model.id), false, "without the gateway URL the model is not managed");
+  await legacy.whenWritesSettle();
+  legacy.close();
+
+  // The managed store is recognized by its base URL, not its display name:
+  // renaming the provider must not stop the token rotation.
+  const store = new SessionStore(tempRoot, undefined, undefined, undefined, true, accounts);
+  await store.load();
+  await store.ensureSecretKey();
+  assert.equal(store.getModelApiToken(model.id), "account-1",
+    "a legacy profile copy is ignored; the rotating provider token wins");
+  assert.equal(store.isManagedCreditsModel(model.id), true, "the base URL identifies the managed credits model");
+
+  // A managed model's credential edit is written to the provider, because a
+  // profile copy could never follow the rotation.
+  await store.updateModel(model.id, {
+    apiProtocol: model.apiProtocol,
+    baseUrl: model.baseUrl,
+    model: model.model,
+    name: model.name,
+    apiToken: "account-2",
+  });
+  assert.equal(store.getProviderApiToken(provider.id), "account-2");
+  assert.equal(store.getModelApiToken(model.id), "account-2");
+
+  // A later rotation removes the legacy row too: reopening without the managed
+  // URL still reads the provider, so it cannot resurrect the stale value.
+  await store.updateProvider(provider.id, { apiToken: "account-3" });
+  assert.equal(store.getModelApiToken(model.id), "account-3");
+  await store.whenWritesSettle();
+  store.close();
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  await reopened.ensureSecretKey();
+  assert.equal(reopened.getModelApiToken(model.id), "account-3");
+  assert.equal(reopened.isManagedCreditsModel(model.id), false, "a store without the gateway URL does not manage it");
+  await reopened.whenWritesSettle();
+  reopened.close();
+
+  // A normal provider keeps per-model overrides: nothing about its models is
+  // rewritten by a provider rotation.
+  const custom = new SessionStore(resolve(process.cwd(), ".tmp", `managed-custom-${Date.now()}-${process.pid}`));
+  await custom.load();
+  await custom.ensureSecretKey();
+  context.after(async () => { await custom.whenWritesSettle(); custom.close(); await rm(custom.dataDir, { force: true, recursive: true }); });
+  const customProvider = await custom.createProvider({
+    apiProtocol: "openai-chat-completions",
+    baseUrl: "https://custom.example.test/v1",
+    name: "Custom",
+    apiToken: "provider-key",
+  });
+  const customModel = await custom.materializeProviderModel(customProvider.id, "custom-model");
+  assert.equal(custom.isManagedCreditsModel(customModel.id), false, "a custom provider is not a managed credits model");
+  await custom.updateModel(customModel.id, {
+    apiProtocol: customModel.apiProtocol,
+    baseUrl: customModel.baseUrl,
+    model: customModel.model,
+    name: customModel.name,
+    apiToken: "model-key",
+  });
+  assert.equal(custom.getModelApiToken(customModel.id), "model-key");
+  await custom.updateProvider(customProvider.id, { apiToken: "provider-key-2" });
+  assert.equal(custom.getModelApiToken(customModel.id), "model-key",
+    "a custom provider's explicit model credential is not overwritten");
+});
+
+test("a session can inherit, force managed, or pin an external environment", async (context) => {
+  const tempRoot = resolve(process.cwd(), ".tmp", `session-environment-${Date.now()}-${process.pid}`);
+  context.after(() => rm(tempRoot, { force: true, recursive: true }));
+  const store = new SessionStore(tempRoot);
+  await store.load();
+  const now = new Date().toISOString();
+  const external = { createdAt: now, currentRevisionId: "external-rev-1", id: "external-1", kind: "external", language: "python", name: "sci", status: "ready", updatedAt: now } as Environment;
+  await store.replaceScientificEnvironmentCatalog([external], []);
+  const project = await store.createProject("Environment session");
+  const session = await store.createSession(project.id, "Environment session", {}, {}, { allowUnconfiguredModel: true });
+
+  const inherited = await store.setSessionEnvironment(session.id, { mode: "inherit" });
+  assert.equal(inherited.effective.externalEnvironmentId, undefined);
+  assert.equal(inherited.overrides.externalEnvironmentId, undefined);
+
+  const managed = await store.setSessionEnvironment(session.id, { mode: "managed" });
+  assert.equal(managed.effective.externalEnvironmentId, null);
+  assert.equal(managed.overrides.externalEnvironmentId, null);
+
+  const pinned = await store.setSessionEnvironment(session.id, { environmentId: "external-1", mode: "external" });
+  assert.equal(pinned.effective.externalEnvironmentId, "external-1");
+  await assert.rejects(
+    () => store.setSessionEnvironment(session.id, { environmentId: "missing", mode: "external" }),
+    /not an external environment/,
+  );
+
+  const reopened = new SessionStore(tempRoot);
+  await reopened.load();
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, "external-1");
+
+  const unchanged = reopened.getSession(session.id)!.updatedAt;
+  await reopened.setSessionEnvironment(session.id, { environmentId: "external-1", mode: "external" });
+  assert.equal(reopened.getSession(session.id)!.updatedAt, unchanged, "re-selecting the same value is not a write");
+
+  // Only the dedicated route may write the pin. The generic session write and
+  // the global/project layers must not store an unvalidated id.
+  await reopened.replaceSessionSettings(session.id, { externalEnvironmentId: "missing" });
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, "external-1");
+  await reopened.replaceGlobalSettings({ externalEnvironmentId: "external-1" });
+  assert.equal(reopened.getGlobalSettings().overrides.externalEnvironmentId, undefined);
+  await reopened.replaceProjectSettings(project.id, { externalEnvironmentId: "external-1" });
+  assert.equal(reopened.getProjectSettings(project.id).overrides.externalEnvironmentId, undefined);
+
+  // Removing the environment must not leave the Session pointing at an id no
+  // Runner can resolve.
+  await reopened.replaceScientificEnvironmentCatalog([], []);
+  assert.equal(reopened.getSessionSettings(session.id).effective.externalEnvironmentId, undefined);
 });

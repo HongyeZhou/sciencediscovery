@@ -16,17 +16,16 @@ import { useEffect, useState } from "react";
 
 import { commitsOnEnter } from "../app/ime-enter.js";
 import { PANEL_NUDGE_STEP, PANEL_NUDGE_STRIDE, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH } from "../app/panel-width.js";
-import { projectWithName } from "../app/project-name.js";
 import type { SidebarResize } from "../app/use-sidebar-width.js";
 import type { WorkspaceActions } from "../app/use-workspace.js";
 import { byRecency, untitled } from "../app/session-order.js";
 import { formatStars, REPO_URL, useGithubStars } from "../app/use-github-stars.js";
 import { openFeedback } from "../feedback/open.js";
-import type { Project, Session, WorkbenchSearchResponse, WorkbenchSearchResult } from "../api/types.js";
+import type { Project, Session, SessionActiveRun, WorkbenchSearchResponse, WorkbenchSearchResult } from "../api/types.js";
 import { hasOpenSurface } from "./dialog-escape.js";
 import { SearchDialog, type SearchKindFilter } from "./SearchDialog.js";
 import { TEXT } from "../text.js";
-import { PromptDialog } from "./PromptDialog.js";
+import { NewProjectDialog } from "./NewProjectDialog.js";
 import { RowMenu, type MenuState } from "./RowMenu.js";
 import { sessionTitle } from "../app/session-title.js";
 import { SidebarToggle } from "./SidebarToggle.js";
@@ -68,8 +67,10 @@ interface Props {
   projects: Project[];
   /** The Sessions that belong to no Project, newest first. */
   recent: Session[];
-  /** Whether the open Session is running a task, which its row shows. */
-  running?: boolean;
+  /** Every Session's own unfinished run, keyed by Session id. A row shows its
+   *  own run whether or not it is the open Session, so switching conversations
+   *  does not hide a background turn. */
+  sessionRuns?: Record<string, SessionActiveRun | undefined>;
   /** What `GET /api/search` answered for the current query, if anything. */
   searchResults?: WorkbenchSearchResponse;
   /** Why the last search failed, when it did. */
@@ -195,7 +196,7 @@ export function Sidebar({
   projects,
   recent,
   resize,
-  running,
+  sessionRuns,
   searchError,
   searchQuery = "",
   searchResults,
@@ -267,13 +268,25 @@ export function Sidebar({
     y: event.clientY,
   });
 
-  const toggleFold = (id: string) =>
+  /** Fold a Project away, or bring it back. Unfolding shows the page a
+   *  Project starts with: asking a list to show past its page is a one-off
+   *  look at that list, not a property of the Project (Issue #2296). The two
+   *  state sets are independent, so they are updated separately — never one
+   *  from inside the other's updater. */
+  const toggleFold = (id: string) => {
     setFolded((current) => {
       const next = new Set(current);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+    setExpanded((current) => {
+      if (!current.has(id)) return current;
+      const next = new Set(current);
+      next.delete(id);
+      return next;
+    });
+  };
 
   const showAll = (key: string) =>
     setExpanded((current) => {
@@ -325,6 +338,11 @@ export function Sidebar({
   const sessionRow = (session: Session) => {
     const active = session.id === activeSessionId;
     const editing = renaming?.kind === "session" && renaming.session.id === session.id;
+    const activeRun = sessionRuns?.[session.id];
+    // The Session's own state, not the open view's: a background run keeps its
+    // indicator, and its 归档 entry is inert for the same reason. One read for
+    // the menu's four uses, so the label, hint and note cannot disagree.
+    const archive = archiveActionFor(session, activeRun !== undefined);
     return (
       <div className={`side-row side-sub${active ? " is-active" : ""}`} key={session.id}>
         <button
@@ -338,8 +356,21 @@ export function Sidebar({
         >
           {editing ? renameField(renaming) : <span className="side-session-name">{basename(session)}</span>}
           {/* The run belongs to this Session, not to a section of its own: a
-              second row for it would be the same conversation listed twice. */}
-          {running && active ? <span aria-hidden="true" className="side-spinner" /> : null}
+              second row for it would be the same conversation listed twice.
+              One indicator per row: the server already reduced concurrent runs
+              to the most actionable one. */}
+          {activeRun === undefined ? null : (
+            <span
+              aria-label={TEXT.sidebar.runStatus[activeRun.status]}
+              className={activeRun.status === "running"
+                ? "side-spinner"
+                : `side-run-indicator side-run-${activeRun.status}`}
+              role="img"
+              title={TEXT.sidebar.runStatus[activeRun.status]}
+            >
+              {activeRun.status === "blocked" ? "!" : null}
+            </span>
+          )}
           {editing ? null : <span className="side-session-time">{stamp(session)}</span>}
         </button>
         <div className="side-actions">
@@ -362,10 +393,8 @@ export function Sidebar({
                   // by the service with a 409, and that one is the menu's `note`,
                   // because it is why the entry is inert.
                   {
-                    disabled: archiveActionFor(session, running === true && active).disabled,
-                    ...(archiveActionFor(session, running === true && active).hint !== undefined
-                      ? { hint: archiveActionFor(session, running === true && active).hint as string }
-                      : {}),
+                    disabled: archive.disabled,
+                    ...(archive.hint !== undefined ? { hint: archive.hint } : {}),
                     // A box with its lid, the same "put it away, it can come
                     // back" idea as the 会话管理 page it lands on. Drawn inline
                     // like the export glyph: the design has no icon font.
@@ -376,7 +405,7 @@ export function Sidebar({
                         <path d="M10 12h4" />
                       </svg>
                     ),
-                    label: archiveActionFor(session, running === true && active).label,
+                    label: archive.label,
                     onSelect: () => {
                       if (session.archivedAt === undefined) actions.archiveSession(session);
                       else actions.restoreSession(session);
@@ -404,9 +433,7 @@ export function Sidebar({
                     onSelect: () => void actions.deleteSession(session),
                   },
                 ],
-                ...(archiveActionFor(session, running === true && active).note !== undefined
-                  ? { note: archiveActionFor(session, running === true && active).note as string }
-                  : {}),
+                ...(archive.note !== undefined ? { note: archive.note } : {}),
               })
             }
             title={TEXT.sessionBar.sessionMenu}
@@ -524,6 +551,11 @@ export function Sidebar({
                       <path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z" />
                     </svg>
                     <span className="label">{project.name}</span>
+                    {project.workspaceKind === "external" ? (
+                      <span className="side-project-external" title={TEXT.projectFolders.badgeHint}>
+                        {TEXT.projectFolders.externalBadge}
+                      </span>
+                    ) : null}
                     {/* No chevron beside the name: the name itself is the fold
                         control. `aria-expanded` above carries the state, so a
                         `^`/`v` glyph beside it would only repeat what the row
@@ -549,10 +581,32 @@ export function Sidebar({
                   <button
                     aria-label={TEXT.sidebar.projectMenu}
                     className="side-mini-button"
-                    onClick={(event) =>
+                    onClick={async (event) => {
+                      const anchored = anchor(event);
+                      // Moving a healthy folder is not an everyday action: the
+                      // item is offered when the folder is unusable, which is
+                      // the case it recovers from. The server additionally
+                      // refuses while a run is bound to the old folder.
+                      const status = project.workspaceKind === "external"
+                        ? await actions.projectWorkspaceStatus(project)
+                        : undefined;
+                      const canReassign = project.workspaceKind === "external"
+                        && (status === undefined || !status.exists || !status.writable);
                       setMenu({
-                        ...anchor(event),
+                        ...anchored,
                         items: [
+                          ...(project.workspaceKind === "external" ? [
+                            {
+                              icon: "📂",
+                              label: TEXT.projectFolders.open,
+                              onSelect: () => void actions.openProjectFolder(project),
+                            },
+                            ...(canReassign ? [{
+                              icon: "🔁",
+                              label: TEXT.projectFolders.reassign,
+                              onSelect: () => void actions.reassignProjectFolder(project),
+                            }] : []),
+                          ] : []),
                           {
                             icon: "✎",
                             label: TEXT.menu.rename,
@@ -564,8 +618,8 @@ export function Sidebar({
                             onSelect: () => actions.deleteProject(project),
                           },
                         ],
-                      })
-                    }
+                      });
+                    }}
                     title={TEXT.sidebar.projectMenu}
                     type="button"
                   >
@@ -635,20 +689,15 @@ export function Sidebar({
       </div>
 
       {creating ? (
-        <PromptDialog
+        <NewProjectDialog
           accept={TEXT.menu.confirm}
-          fieldLabel={TEXT.sidebar.projectName}
           onCancel={() => setCreating(false)}
-          onSubmit={(name) => {
+          onSubmit={(name, externalRoot) => {
             setCreating(false);
-            void actions.createProject(name);
+            void actions.createProject(name, externalRoot);
           }}
-          placeholder={TEXT.sidebar.projectName}
+          projects={projects}
           title={TEXT.sidebar.newProject}
-          validate={(name) =>
-            projectWithName(projects, name) === undefined
-              ? undefined
-              : TEXT.sidebar.projectNameTaken(name)}
         />
       ) : null}
 

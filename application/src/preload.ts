@@ -72,6 +72,16 @@ const wizard = {
   finish: (): Promise<void> => ipcRenderer.invoke("sd-shell:wizard-finish"),
 };
 
+/** External Project folders: a native folder picker (the main process keeps
+ *  the path) and "open this folder in the file manager", limited to the data
+ *  dir and folders this process handed out. The renderer never names a path it
+ *  invented, and the server validates the folder before a Project uses it. */
+const projectFolders = {
+  pick: (): Promise<{ path: string } | null> => ipcRenderer.invoke("sd-shell:workspace-pick"),
+  open: (path: string): Promise<{ ok: boolean; reason?: string; message?: string }> =>
+    ipcRenderer.invoke("sd-shell:storage-open", path),
+};
+
 /** Study-package export helpers: native save dialog, destination-bound write,
  *  "open file location" and the OS downloads directory. The main process keeps
  *  the chosen path and hands the renderer an opaque token, so the renderer can
@@ -154,6 +164,17 @@ const accountSignIn = {
   },
 };
 
+/** Wake signals from the shell (system resume / unlock). A suspended machine
+ *  freezes the refresh timer; the renderer renews the account session as soon
+ *  as the OS reports the session is usable again. */
+const sessionWake = {
+  onWake: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on("sd-shell:session-wake", listener);
+    return () => ipcRenderer.removeListener("sd-shell:session-wake", listener);
+  },
+};
+
 /** The durable list of finished exports (#1154). Rows carry no filesystem path
  *  the renderer could use for a write: the folder is for display, the token is
  *  the only handle it may hand back. */
@@ -179,6 +200,7 @@ const exportHistory = {
 
 contextBridge.exposeInMainWorld("sdShell", {
   tokenInjected: injected,
+  projectFolders,
   /** Platform tag for the shell's own pages ("win32" | "darwin" | "linux"),
    *  so Windows-specific copy (antivirus hints, MAX_PATH advice) can be
    *  swapped without UA sniffing. Truth comes from the main process's world,
@@ -260,6 +282,8 @@ contextBridge.exposeInMainWorld("sdShell", {
   accountSessionStorage,
   /** HUAWEI sign-in through the system browser (one-shot loopback callback). */
   accountSignIn,
+  /** System resume / unlock, forwarded by the main process. */
+  sessionWake,
   /** First-run wizard. */
   wizard,
   /** Study-package export helpers (undefined outside the shell). */

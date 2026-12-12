@@ -19,6 +19,7 @@ import type {
   WorkbenchSearchResult,
 } from "../../src/api/types.js";
 import { GUIDE_STORAGE_KEY, LOCALE_STORAGE_KEY, RIGHT_PANEL_STORAGE_KEY, SIDEBAR_STORAGE_KEY } from "../../src/state/storage.js";
+import { PANEL_COMPACT_WIDTH } from "../../src/app/panel-width.js";
 
 const [language, scenario] = process.argv.slice(2);
 assert.ok(language === "zh-CN" || language === "en");
@@ -148,6 +149,8 @@ const SEARCH_SCENARIOS = new Set([
   "search-artifact-hit-cross-session",
   "search-artifact-hit-no-session",
 ]);
+/** Session details whose transcript is not empty; an empty one is the welcome page (#2217). */
+const sessionDetails = new Map<string, Array<{ content: string; createdAt: string; id: string; role: "user" | "assistant" }>>();
 let searchHit: WorkbenchSearchResult | undefined;
 let searchOtherSessionId: string | undefined;
 let searchArtifacts = (_sessionId: string): SessionArtifactOutput[] => [];
@@ -163,6 +166,13 @@ if (SEARCH_SCENARIOS.has(scenario)) {
   data.projects.push(project);
   const currentSession = newSession("inbox");
   currentSession.title = "Current conversation";
+  // A conversation with content: an empty one is the welcome page and draws no
+  // task header at all (#2217), so the cross-session case could not tell "did not
+  // switch" from "never opened". The detail route answers from this map.
+  sessionDetails.set(currentSession.id, [
+    { content: "看一下这个晶体结构", createdAt: now, id: "search-user", role: "user" },
+    { content: "晶格常数是 5.43 Å。", createdAt: now, id: "search-assistant", role: "assistant" },
+  ]);
   currentSession.updatedAt = new Date(Date.parse(now) + 2_000).toISOString();
   const otherSession = newSession(project.id);
   otherSession.title = "Other conversation";
@@ -346,7 +356,10 @@ const state = url.searchParams.get("state") ?? "active";
     delete restored.archivedAt;
     result = { ...restored, messages: [] };
   }
-  else if (/^\/api\/sessions\/[^/]+$/u.test(path)) result = { ...data.sessions.find(session => path.endsWith(session.id)), messages: [] };
+  else if (/^\/api\/sessions\/[^/]+$/u.test(path)) {
+    const id = path.split("/")[3]!;
+    result = { ...data.sessions.find(session => session.id === id), messages: sessionDetails.get(id) ?? [] };
+  }
   else {
     unexpected.push(`${method} ${path}`);
     return Response.json({ error: `Unexpected request: ${method} ${path}` }, { status: 500 });
@@ -658,11 +671,26 @@ try {
     // #1634: the panel used to take the sidebar's place. Both columns are up on
     // the first render now, because the stored panel flag no longer suppresses
     // the task column.
-    const panel = () => root().findAllByProps({ className: "workspace-panel" }).length;
+    // The panel carries state classes (compact while no document is open), so
+    // the match is on the token rather than the whole class attribute.
+    const panel = () => root().findAll(
+      node => String(node.props.className).split(" ").includes("workspace-panel"),
+    ).length;
     assert.ok(!shellClasses().includes("sidebar-hidden"), "the sidebar is up with the panel open");
     assert.ok(!shellClasses().includes("workspace-hidden"), "the panel is up");
     assert.equal(root().findAllByProps({ className: "side-new" }).length, 1, "the session column is rendered");
     assert.equal(panel(), 1, "the panel is rendered");
+    // The shell publishes the rendered width, not the remembered reading width:
+    // surfaces outside the panel (the toast stack) read the same property.
+    const shell = root().findAll(
+      node => String(node.props.className).split(" ").includes("app-shell"),
+    )[0];
+    const shellStyle = shell?.props.style as Record<string, string> | undefined;
+    assert.equal(
+      shellStyle?.["--panel-width"],
+      `${PANEL_COMPACT_WIDTH}px`,
+      "the shell publishes the compact panel width",
+    );
     // Folding the sidebar leaves the panel open — the move that used to close it.
     await click(sidebarToggle(true));
     assert.ok(shellClasses().includes("sidebar-hidden"));

@@ -26,10 +26,10 @@ import { appendEvolveDirection, isEvidenceSessionReadOnly, isEvolveRunLive, type
 import { ApiClient, ApiRequestError } from "./api/client.js";
 import { TOKEN_STORAGE_KEY } from "./state/storage.js";
 import { AccountApiError, accountsConfigured, revokeAccountSession } from "./auth/account.js";
-import { CREDITS_PROVIDER_NAME, ensureCreditsModel } from "./auth/credits-model.js";
+import { ensureCreditsModel, isCreditsProvider } from "./auth/credits-model.js";
 import { requiresLocalToken } from "./auth/gate.js";
-import { clearSession, readSession, saveSession, sessionRefreshDelayMs, type UserSession } from "./auth/session.js";
-import { ensureFreshAccountSession } from "./auth/session-refresh.js";
+import { clearSession, readSession, saveSession, startSessionRefreshLoop, type UserSession } from "./auth/session.js";
+import { ensureFreshAccountSession, subscribeSessionWake } from "./auth/session-refresh.js";
 import { sendWithFreshSession } from "./auth/run-session.js";
 import { LoginPage, hasAuthCallback, settleAuthCallback, settleAuthTicket } from "./views/LoginPage.js";
 import { AccountPage, SignedOutAccount } from "./views/AccountPage.js";
@@ -50,7 +50,8 @@ import type {
 import { CATALOG_FAILURES_BEFORE_STALE, createCatalogPoll } from "./app/catalog-poll.js";
 import { resumeGitSkillImport } from "./app/git-skill-import-job.js";
 import type { GuideStep } from "./app/guide.js";
-import { isEmptyTranscript, landingKey } from "./app/landing.js";
+import { isLandingPage, landingKey, showsSessionHeader } from "./app/landing.js";
+import { effectiveThinking } from "./app/model-thinking.js";
 import { isEmptyDraft, readDraft, writeDraft, type ComposerDraft } from "./app/draft-store.js";
 import { canExportSession } from "./app/session-export.js";
 import { sessionTitle } from "./app/session-title.js";
@@ -66,7 +67,8 @@ import { followSubagent } from "./app/follow-subagent.js";
 import { useFileDrop } from "./app/use-file-drop.js";
 import { startUpload, uploadBlocked } from "./app/upload.js";
 import { useLanguage } from "./app/use-language.js";
-import { panelCanShow, panelStandsOpen } from "./app/panel-width.js";
+import { panelIsCompact } from "./app/panel-compact.js";
+import { PANEL_COMPACT_WIDTH, panelCanShow, panelStandsOpen } from "./app/panel-width.js";
 import { usePanelWidth } from "./app/use-panel-width.js";
 import { useSidebarWidth } from "./app/use-sidebar-width.js";
 import { useWorkspace } from "./app/use-workspace.js";
@@ -119,7 +121,7 @@ import { Landing } from "./views/Landing.js";
 import { MemoryCardDialog } from "./views/MemoryCardDialog.js";
 import { OfflineScreen } from "./views/OfflineScreen.js";
 import { Rail } from "./views/Rail.js";
-import { SessionBar } from "./views/SessionBar.js";
+import { LandingHeaderToggle, SessionBar } from "./views/SessionBar.js";
 import { Trajectory } from "./views/Trajectory.js";
 import { IdeaResearchCards } from "./views/idea/IdeaResearchCard.js";
 import { IdeaResearchPanel } from "./views/idea/IdeaResearchPanel.js";
@@ -336,53 +338,46 @@ export function App({ initialToken }: Props) {
   // The account session is what the composer's balance and the sidebar's user
   // card read. The local service token alone is not an account: it is only the
   // credential that lets the shell reach this machine.
+  // A suspended window does not run the refresh timer, so the first request
+  // after sleep can carry a token that expired while the machine was idle: the
+  // wake signals below put the loop on its wake-up path (short account
+  // timeout, quick retries) instead of waiting for a timer that may not fire
+  // late on every platform.
   useEffect(() => {
     if (!accountSession) return;
-    let cancelled = false;
-    let timerId: number | undefined;
-    const schedule = (delay: number) => {
-      if (cancelled) return;
-      timerId = window.setTimeout(() => {
-        void ensureFreshAccountSession(accountSession).then((next) => {
-          if (!cancelled && next && next.accessToken !== accountSession.accessToken) setAccountSession(next);
-        }).catch((error: unknown) => {
-          if (!cancelled && error instanceof AccountApiError && error.denied) {
-            clearSession();
-            setAccountSession(undefined);
-            setToken("");
-          }
-        }).finally(() => {
-          schedule(Math.max(sessionRefreshDelayMs(accountSession), 30_000));
-        });
-      }, delay);
-    };
-    schedule(sessionRefreshDelayMs(accountSession));
-    return () => {
-      cancelled = true;
-      if (timerId !== undefined) window.clearTimeout(timerId);
-    };
-  }, [accountSession]);
-
-  // A suspended window does not run the refresh timer, so the first request
-  // after sleep can carry a token that expired while the machine was idle.
-  // Refresh as soon as the window comes back instead of waiting for the timer.
-  useEffect(() => {
-    if (!accountSession || !accountsConfigured()) return;
-    const refreshNow = () => {
-      void ensureFreshAccountSession(accountSession).then((next) => {
-        if (next && next.accessToken !== accountSession.accessToken) setAccountSession(next);
-      }).catch(() => undefined);
-    };
+    const loop = startSessionRefreshLoop({
+      session: accountSession,
+      ensureFresh: ensureFreshAccountSession,
+      onSession: setAccountSession,
+      onDenied: () => {
+        clearSession();
+        setAccountSession(undefined);
+        setToken("");
+      },
+    });
+    if (!accountsConfigured()) return loop.stop;
     const onVisibility = () => {
-      if (document.visibilityState === "visible") refreshNow();
+      if (document.visibilityState === "visible") loop.wake();
     };
-    window.addEventListener("focus", refreshNow);
-    window.addEventListener("online", refreshNow);
+    const onPageShow = (event: PageTransitionEvent) => {
+      // Restored from the back/forward cache (or a suspended page): the timer
+      // did not run, so renew before the first request.
+      if (event.persisted) loop.wake();
+    };
+    // The shell's powerMonitor sees a real system resume / unlock even when the
+    // window stayed visible, where the events below do not fire.
+    const unsubscribeWake = subscribeSessionWake(loop.wake);
+    window.addEventListener("focus", loop.wake);
+    window.addEventListener("online", loop.wake);
+    window.addEventListener("pageshow", onPageShow);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
-      window.removeEventListener("focus", refreshNow);
-      window.removeEventListener("online", refreshNow);
+      unsubscribeWake?.();
+      window.removeEventListener("focus", loop.wake);
+      window.removeEventListener("online", loop.wake);
+      window.removeEventListener("pageshow", onPageShow);
       document.removeEventListener("visibilitychange", onVisibility);
+      loop.stop();
     };
   }, [accountSession]);
 
@@ -1015,8 +1010,12 @@ export function App({ initialToken }: Props) {
     refreshKey: `${state.detail?.updatedAt ?? ""}:${state.detail?.messages.map(message => message.id).join(",") ?? ""}:${state.run.status ?? ""}:${state.run.turns.flatMap(turn => turn.tools.map(tool => `${tool.id}:${tool.trace.status}`)).join(",")}`,
     onChange: actions.refreshConfiguration,
   });
-  const landing = !state.loadingSession && !state.running && isEmptyTranscript(state)
-    && !configuration.requests.length && !configuration.legacyRequests.length && !configuration.loading && !configuration.error;
+  const landing = isLandingPage({
+    configuration,
+    loadingSession: state.loadingSession,
+    running: state.running,
+    transcript: state,
+  });
 
   useEffect(() => {
     pageRef.current = { landing, running: state.running };
@@ -1171,7 +1170,7 @@ export function App({ initialToken }: Props) {
   /** Whether a model belongs to the credits provider. */
   const creditsProviderIds = new Set(
     state.providers
-      .filter((provider) => provider.name === CREDITS_PROVIDER_NAME)
+      .filter((provider) => isCreditsProvider(provider))
       .map((provider) => provider.id)
       .filter((id): id is string => Boolean(id)),
   );
@@ -1540,9 +1539,18 @@ export function App({ initialToken }: Props) {
   // the inset and the column cannot disagree about what is on screen.
   outputsRef.current = state.outputs;
 
+  // The shell publishes the width the panel is actually laid out at, not the
+  // remembered reading width: the toast stack stops at the panel's edge and
+  // reads the same property. Compact means no document is open in the group on
+  // screen; the remembered width is still what `resize` hands back when a
+  // document opens.
+  const panelCompact = !panelFullscreen && panelIsCompact(state.tabs, panelGroup, {
+    subagent: openSubagent !== undefined,
+    tool: openTool !== undefined,
+  });
   const shellStyle = {
     "--d-sidebar": `${sidebar.width}px`,
-    "--panel-width": `${resize.width}px`,
+    "--panel-width": `${panelCompact ? PANEL_COMPACT_WIDTH : resize.width}px`,
   } as CSSProperties;
 
   // The archived row belongs to the Session page in both of its shapes. An
@@ -1894,8 +1902,17 @@ export function App({ initialToken }: Props) {
    *  after that the composer owns the field and reports every edit back. */
   const surfaceKey = landingKey(state);
   const savedDraft = readDraft(surfaceKey);
+  // #2139: what the next run will send, resolved the same way `runs/index.ts`
+  // resolves it (a settings override, then the model default, then the provider)
+  // and then gated the same way the request builder gates it.
+  const composerThinking = effectiveThinking(
+    state.detail,
+    state.models.find((model) => model.id === state.selectedModelId),
+    state.providers,
+  );
   const composerProps: Omit<ComponentProps<typeof Composer>, "landing" | "seed" | "tag"> = {
     activeProjectId: state.activeProjectId,
+    thinking: composerThinking,
     // The session's own mode, else the reader's last choice, else the project/global
   // default the service would apply — never a third "follow settings" state (#1204).
   approvalMode: state.detail?.approvalMode ?? lastApprovalMode ?? state.defaultApprovalMode ?? "ask_for_dangerous",
@@ -1921,6 +1938,7 @@ export function App({ initialToken }: Props) {
     attachLimit,
     attachments: state.attachments,
     client,
+    sessionId: state.sessionId,
     // A mount starts from the sentence this page was left holding. An empty
     // record is passed as no draft at all, so the composer's own initial state
     // is what it always was for a page nobody has written on.
@@ -1945,7 +1963,7 @@ export function App({ initialToken }: Props) {
   },
     onClearAttachments: actions.clearAttachments,
     onClearCommand: () => setSeededCommand(undefined),
-    onCreateProject: (name) => void actions.createProject(name),
+    onCreateProject: (name, externalRoot) => void actions.createProject(name, externalRoot),
     onEvolve: openEvolve,
     onIdeaTree: openIdeaTree,
     onOpenSettings: () => openSettings("models"),
@@ -2065,9 +2083,11 @@ export function App({ initialToken }: Props) {
             setSettingsOpen(false);
             setAccountOpen(true);
           }}
-          onOpenSettings={() => openSettings(settingsGroup)}
+          onOpenSettings={() => openSettings(["skills", "mcp", "specialists"].includes(settingsGroup) ? "general" : settingsGroup)}
+          activeCapability={settingsGroup === "skills" || settingsGroup === "mcp" || settingsGroup === "specialists" ? settingsGroup : undefined}
+          onOpenCapability={openSettings}
           onSelectTask={() => {
-            setSettingsOpen(false);
+            closeSettings();
             setAccountOpen(false);
           }}
           settingsOpen={settingsOpen}
@@ -2088,7 +2108,7 @@ export function App({ initialToken }: Props) {
             projects={state.projects}
             recent={state.recent}
             resize={sidebar}
-            running={state.running}
+            sessionRuns={state.sessionRuns}
             searchError={state.searchError}
             searchQuery={state.searchQuery}
             searchResults={state.searchResults}
@@ -2102,21 +2122,37 @@ export function App({ initialToken }: Props) {
         ) : null}
 
         <main className="main-area" inert={panelFullscreen}>
-          <SessionBar
-            actions={actions}
-            detail={state.detail}
-            onExpandSidebar={expandSidebar}
-            onToggleWorkspace={() => setWorkspaceOpen(true)}
-            // A Session outside every Project is not "in 会话": that is
-            // the column's name for the list, not a place to print beside the
-            // title, so the bar carries no Project at all for one.
-            projectName={state.activeProject?.kind === "inbox" ? undefined : state.activeProjectName}
-            sidebarCollapsed={showExpand}
-            workspaceOpen={panelOpen}
-            workspaceToggleAvailable={panelCanShow(resize.viewport)}
-            view={sessionView}
-            onViewChange={state.sessionId ? setSessionView : undefined}
-          />
+          {showsSessionHeader({
+            detail: state.detail,
+            landing,
+            // An archived Session or an imported evidence snapshot keeps its bar
+            // even with an empty transcript: that bar is where its read-only
+            // state is named (#2217 review).
+            readOnly: sessionReadOnly(state.detail) !== undefined,
+            sessionId: state.sessionId,
+            view: sessionView,
+          }) ? (
+            <SessionBar
+              actions={actions}
+              detail={state.detail}
+              onExpandSidebar={expandSidebar}
+              onToggleWorkspace={() => setWorkspaceOpen(true)}
+              // A Session outside every Project is not "in 会话": that is
+              // the column's name for the list, not a place to print beside the
+              // title, so the bar carries no Project at all for one.
+              projectName={state.activeProject?.kind === "inbox" ? undefined : state.activeProjectName}
+              sidebarCollapsed={showExpand}
+              workspaceOpen={panelOpen}
+              workspaceToggleAvailable={panelCanShow(resize.viewport)}
+              view={sessionView}
+              onViewChange={state.sessionId ? setSessionView : undefined}
+            />
+          ) : showExpand ? (
+            // The welcome page has no conversation to name, but a folded sidebar
+            // still needs its way back, and that control lives in this header
+            // (#2217 review F1).
+            <LandingHeaderToggle onExpandSidebar={expandSidebar} />
+          ) : null}
           {sessionView === "trajectory" && state.sessionId !== undefined ? (
             <Trajectory
               client={client}

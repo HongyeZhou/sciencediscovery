@@ -13,15 +13,15 @@
 // limitations under the License.
 
 import { createHash, randomUUID } from "node:crypto";
-import { hostname, userInfo } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import { constants } from "node:fs/promises";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { Readable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
-import { access, mkdir, mkdtemp, open, readdir, realpath, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
-import { dirname, delimiter, isAbsolute, relative, resolve, sep } from "node:path";
+import { access, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
+import { dirname, delimiter, isAbsolute, parse, relative, resolve, sep } from "node:path";
 
 import {
   detectSandboxCapability,
@@ -93,6 +93,13 @@ export async function sandboxLaunchProfile(
 
 /** Default workspace total quota: 10 GiB. 0 disables the quota. */
 export const DEFAULT_MAX_WORKSPACE_BYTES = 10_737_418_240;
+/**
+ * Backstop for an external Project folder. The user's repository is not the
+ * application's managed workspace, so the 10 GiB workspace quota does not
+ * describe it; the runner still refuses to keep writing past a very large
+ * finite ceiling instead of running with the quota switched off.
+ */
+export const EXTERNAL_WORKSPACE_QUOTA_BYTES = 107_374_182_400; // 100 GiB
 /** Default retained stdout+stderr budget. 0 disables truncation. */
 export const DEFAULT_MAX_OUTPUT_BYTES = 1_073_741_824;
 /** @deprecated Per-file execution quota was removed. Kept as 0 for /health. */
@@ -164,6 +171,56 @@ export interface ExecutorConfig extends SandboxRuntimeConfig {
   closeSeccompFilter?: (handle: FileHandle) => Promise<void>;
 }
 
+/**
+ * Roots this execution may use beyond the Runner's own projects tree. An
+ * external Project root is supplied by the authenticated control API after it
+ * validated the folder (realpath, not a sensitive root, outside its data dir);
+ * it is an authorization grant for this one execution, not a Runner setting.
+ */
+export function authorizedWorkspaceRoots(
+  config: Pick<ExecutorConfig, "extraWorkspaceRoots">,
+  request: { workspaceExternalRoot?: string },
+): string[] {
+  const roots = config.extraWorkspaceRoots ?? [];
+  return request.workspaceExternalRoot ? [...roots, request.workspaceExternalRoot] : roots;
+}
+
+/**
+ * The quota that applies to this execution. An external root is the user's
+ * existing repository or dataset, so the product's workspace quota does not
+ * describe it and must not refuse the run; the directory is still counted in
+ * its own file listing and provenance.
+ */
+export function effectiveWorkspaceQuota(maxWorkspaceBytes: number, request: { workspaceExternalRoot?: string }): number {
+  return request.workspaceExternalRoot ? Math.max(maxWorkspaceBytes, EXTERNAL_WORKSPACE_QUOTA_BYTES) : maxWorkspaceBytes;
+}
+
+/** Roots an external grant must never name, checked again on the Runner side. */
+const RUNNER_SENSITIVE_ROOTS = ["/etc", "/proc", "/sys", "/dev", "/boot", "/private", "/System", "/Library", "/usr", "/bin", "/sbin"];
+
+/**
+ * Defence in depth for `workspaceExternalRoot`: the API validated the folder,
+ * but the Runner re-checks the path it is about to mount and make writable.
+ * Throws with a readable reason instead of trusting the request.
+ */
+export async function assertExternalWorkspaceGrant(dataDir: string, root: string): Promise<void> {
+  if (!isAbsolute(root)) throw new Error("External workspace must be an absolute path");
+  const canonical = await realpath(root);
+  if (canonical !== resolve(root)) throw new Error("External workspace must be a real path without symbolic-link rewriting");
+  if (!(await stat(canonical)).isDirectory()) throw new Error("External workspace must be a directory");
+  const dataRoot = await realpath(dataDir).catch(() => resolve(dataDir));
+  const inside = (child: string, parent: string) => child === parent || child.startsWith(`${parent}${sep}`);
+  if (inside(canonical, dataRoot) || inside(dataRoot, canonical)) {
+    throw new Error("External workspace must not overlap the Runner data directory");
+  }
+  if (parse(root).root === canonical) throw new Error("External workspace must not be a filesystem root");
+  if (canonical === homedir()) throw new Error("External workspace must not be the home directory itself");
+  for (const sensitive of RUNNER_SENSITIVE_ROOTS) {
+    if (inside(canonical, sensitive)) throw new Error(`External workspace must not be inside ${sensitive}`);
+  }
+  await access(canonical, constants.W_OK);
+}
+
 export function executorSandboxKind(config: SandboxRuntimeConfig): SandboxKind {
   // Programmatic callers that predate multi-platform support keep the Linux
   // contract. The process entrypoint always resolves and sets the provider.
@@ -206,9 +263,36 @@ export function workspaceQuotaExceededMessage(limit: number): string {
     + `(current limit from system quota settings / SCIENCE_AGENT_MAX_WORKSPACE_BYTES; set to 0 for unlimited)`;
 }
 
-export function workspaceQuotaPrecheckMessage(limit: number): string {
+/** Said when an execution leaves its workspace over the quota. */
+export function workspaceOverQuotaMessage(limit: number): string {
   return `Workspace exceeds the ${limit} byte execution quota `
     + `(current limit from system quota settings / SCIENCE_AGENT_MAX_WORKSPACE_BYTES; set to 0 for unlimited)`;
+}
+
+/**
+ * Said when an execution in a workspace that is over its quota leaves it larger
+ * than the execution was allowed to. `removed` counts the files the execution
+ * created, which the Runner has removed again. `unrepaid` says that the
+ * workspace is still above the limit, so that no execution can start in it.
+ */
+export function workspaceRecoveryLimitMessage(limit: number, removed: number, unrepaid: boolean): string {
+  return `Workspace is above the ${limit} bytes an execution may leave in a workspace that is over its quota, `
+    + "so an execution there may remove content but not add to it"
+    + (removed > 0 ? `. The Runner removed the ${removed} file${removed === 1 ? "" : "s"} this execution created` : "")
+    + (unrepaid
+      ? ". Files that already existed are larger than before, so no execution can start in this workspace"
+        + " until content is removed outside an execution or the quota is raised"
+      : `. Remove content until the workspace is at or below ${limit} bytes, or raise the quota`)
+    + ` (current limit from system quota settings / SCIENCE_AGENT_MAX_WORKSPACE_BYTES; set to 0 for unlimited)`;
+}
+
+/**
+ * Said when no execution can start in a workspace that is over its quota,
+ * because an earlier execution left the workspace larger than allowed.
+ */
+export function workspaceUnrepaidMessage(quota: number, allowed: number): string {
+  return `${workspaceOverQuotaMessage(quota)} An earlier execution left the workspace larger than the ${allowed} bytes allowed there, `
+    + "so no execution can start in it until content is removed outside an execution or the quota is raised";
 }
 
 export async function workspaceSnapshot(workspaceRoot: string): Promise<Map<string, string>> {
@@ -225,18 +309,37 @@ export async function workspaceSnapshot(workspaceRoot: string): Promise<Map<stri
     });
     for (const entry of entries) {
       const fullPath = resolve(directory, entry.name);
-      if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
         await visit(fullPath);
         continue;
       }
-      if (!entry.isFile()) continue;
-      const metadata = await stat(fullPath).catch((error: NodeJS.ErrnoException) => {
+      const metadata = await lstat(fullPath).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined;
         throw error;
       });
       if (!metadata) continue;
-      snapshot.set(relative(workspaceRoot, fullPath).split(sep).join("/"), `${metadata.size}:${metadata.mtimeMs}`);
+      const path = relative(workspaceRoot, fullPath).split(sep).join("/");
+      if (metadata.isSymbolicLink()) {
+        // A link is part of the committed workspace version, but its bytes are
+        // not workspace bytes. Record the target without dereferencing it and
+        // keep the numeric size prefix at 0 so quota accounting cannot count
+        // the target twice (or at all through the link).
+        const target = await readlink(fullPath, { encoding: "buffer" }).catch((error: NodeJS.ErrnoException) => {
+          if (error.code === "ENOENT" || error.code === "EINVAL") return undefined;
+          throw error;
+        });
+        if (!target) continue;
+        snapshot.set(path, `0:${metadata.ctimeMs}:link:${target.toString("base64url")}`);
+        continue;
+      }
+      if (!metadata.isFile()) continue;
+      // ctime catches a same-size rewrite whose mtime was restored (`touch -r`,
+      // `cp -p`, `rsync -t`). It can over-report a metadata-only change such as
+      // chmod, which is preferable to silently missing changed content. On
+      // Windows, Node >=0.12 maps ctime to the NTFS change time (libuv maps
+      // ChangeTime to st_ctim; birthtime is creation time), so this also covers
+      // the Windows direct-execution Runner.
+      snapshot.set(path, `${metadata.size}:${metadata.ctimeMs}`);
     }
   }
 
@@ -454,28 +557,8 @@ export async function resolveSandboxSkillRoots(
   return { extensionsRoot, packagesRoot };
 }
 
-export async function hostInterpreterMaskArguments(binDirectory = "/usr/bin"): Promise<string[]> {
-  const entries = await readdir(binDirectory);
-  const names = entries.filter((name) => /^(?:python(?:3(?:\.\d+)?)?|R|Rscript)$/.test(name));
-  // Mask the *resolved* target, not the name. On Debian-family hosts these are
-  // real files and the two are the same; on RHEL-family hosts they are symlinks
-  // through /etc/alternatives, and binding onto a symlink makes bwrap follow it
-  // and try to create the mountpoint at the far end — inside the read-only
-  // /usr bind, which fails the whole launch with
-  //   bwrap: Can't create file at /usr/bin/python: No such file or directory
-  // and takes every run_python with it. Masking the shared target instead
-  // leaves each symlink pointing at /dev/null, which is what the mask is for.
-  const targets = new Set<string>();
-  for (const name of names) {
-    try {
-      targets.add(await realpath(`${binDirectory}/${name}`));
-    } catch {
-      // A dangling alternatives link has nothing to mask; skip it rather than
-      // failing every sandbox launch on this host.
-    }
-  }
-  return [...targets].sort().flatMap((target) => ["--ro-bind", "/dev/null", target]);
-}
+export { hostInterpreterMaskArguments } from "./host-interpreter-mask.js";
+import { hostInterpreterMaskArguments } from "./host-interpreter-mask.js";
 
 /**
  * Optional host resources the sandbox may use. Every one of them is absent on
@@ -598,20 +681,180 @@ export async function resolveHostRuntimeSupport(dataDir?: string): Promise<HostR
   return { bindArgs, env };
 }
 
-export function environmentPrefixBindArguments(prefixPath: string): string[] {
+export function environmentPrefixBindArguments(prefixPath: string, writable = false): string[] {
   // Conda packages may embed their installation prefix. Bind only this revision at
   // both the stable tool path and its original absolute path; no parent is exposed.
+  const flag = writable ? "--bind" : "--ro-bind";
   return [
-    "--ro-bind", prefixPath, "/opt/science-env",
-    "--ro-bind", prefixPath, prefixPath,
+    flag, prefixPath, "/opt/science-env",
+    flag, prefixPath, prefixPath,
   ];
 }
 
-async function assertWorkspaceWithinQuota(workspaceRoot: string, maxWorkspaceBytes: number): Promise<void> {
-  if (maxWorkspaceBytes === 0) return;
-  if (await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-    throw new Error(workspaceQuotaPrecheckMessage(maxWorkspaceBytes));
+/** The largest workspace an execution may leave behind. A ceiling of `0` means no limit. */
+export interface WorkspaceLimit {
+  /** The size the workspace must not exceed once the execution has ended. */
+  ceiling: number;
+  /**
+   * The workspace was already over its quota when the execution started. Such
+   * an execution may remove content, but it may not leave the workspace larger
+   * than `ceiling`.
+   */
+  recovery: boolean;
+  /** The size the workspace must not exceed while the execution runs. */
+  whileRunning: number;
+  /** Every path in the workspace when the execution started. Empty when nothing is limited. */
+  paths: ReadonlySet<string>;
+}
+
+/** The bytes in a workspace snapshot. Symlinks are recorded with a size of 0. */
+function snapshotUsage(snapshot: Map<string, string>): number {
+  let total = 0;
+  for (const fingerprint of snapshot.values()) total += Number(fingerprint.slice(0, fingerprint.indexOf(":")));
+  return total;
+}
+
+/**
+ * Where the Runner remembers, per workspace, the size at which the workspace
+ * first went over its quota. The file lives with the Runner's other
+ * per-workspace state and not in the workspace: a command must not read or
+ * change it, and an external folder must not receive files beside it. The key
+ * is a digest for the same reason as in `persistentPythonUserBase`.
+ */
+async function recoveryCeilingFile(dataDir: string, workspaceRoot: string): Promise<string> {
+  // The real path, so that two spellings of one workspace share one remembered size.
+  const key = createHash("sha256").update(await realpath(workspaceRoot)).digest("hex");
+  return resolve(dataDir, "runner-runtime", "workspace-quota", `${key}.json`);
+}
+
+/** The remembered size for a workspace, or `undefined` when it has none. */
+async function rememberedCeiling(dataDir: string, workspaceRoot: string): Promise<number | undefined> {
+  const text = await readFile(await recoveryCeilingFile(dataDir, workspaceRoot), "utf8").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  // A file that cannot be read as a size is treated as none. The cost of that
+  // is one admission without a remembered size, not a workspace that cannot run.
+  // That includes a file which is empty or cut short, which is what a write
+  // leaves behind when it does not finish.
+  let ceiling: unknown;
+  try {
+    ceiling = text === undefined ? undefined : (JSON.parse(text) as { ceiling?: unknown }).ceiling;
+  } catch {
+    ceiling = undefined;
   }
+  return typeof ceiling === "number" && Number.isSafeInteger(ceiling) && ceiling > 0 ? ceiling : undefined;
+}
+
+/**
+ * Remembers the size for a workspace, or forgets it when `ceiling` is
+ * `undefined`.
+ *
+ * The size is written in place, so a write that does not finish leaves a file
+ * which is empty or cut short. `rememberedCeiling` reads that as no remembered
+ * size, and the next execution writes the size whole again. Writing beside the
+ * file and renaming it over the earlier one would keep the earlier size, but
+ * Windows refuses that rename while the file is being read, as another
+ * execution of the same workspace reads it.
+ */
+async function rememberCeiling(dataDir: string, workspaceRoot: string, ceiling: number | undefined): Promise<void> {
+  const file = await recoveryCeilingFile(dataDir, workspaceRoot);
+  if (ceiling === undefined) {
+    await rm(file, { force: true });
+    return;
+  }
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, `${JSON.stringify({ ceiling })}\n`);
+}
+
+/**
+ * The limit an execution works under, taken from the workspace as it is when
+ * the execution starts. A workspace within its quota gets the quota as its
+ * limit.
+ *
+ * A workspace that is already over its quota used to be refused before its
+ * command ran. That also refused the command that would have removed the
+ * oversized content, so nothing could run there until a person raised the
+ * quota or switched it off (#2279). It is now admitted as a recovery
+ * execution, which may remove content but may not leave the workspace larger.
+ *
+ * The size a recovery execution may leave behind is remembered per workspace:
+ * it is the size the workspace had when it first went over its quota, and it
+ * only goes down. Without that, every refused attempt to add content would
+ * raise the size the next attempt starts from. A workspace that is larger than
+ * its remembered size has been left so by an earlier execution, and no
+ * execution starts in it until the excess is gone.
+ */
+export async function workspaceLimitFor(dataDir: string, workspaceRoot: string, maxWorkspaceBytes: number): Promise<WorkspaceLimit> {
+  if (maxWorkspaceBytes === 0) return { ceiling: 0, recovery: false, whileRunning: 0, paths: new Set() };
+  const snapshot = await workspaceSnapshot(workspaceRoot);
+  const admitted = snapshotUsage(snapshot);
+  if (admitted <= maxWorkspaceBytes) {
+    // Back within its quota, so there is no size left to recover to.
+    await rememberCeiling(dataDir, workspaceRoot, undefined);
+    return { ceiling: maxWorkspaceBytes, recovery: false, whileRunning: maxWorkspaceBytes, paths: new Set() };
+  }
+  const remembered = await rememberedCeiling(dataDir, workspaceRoot);
+  if (remembered !== undefined && admitted > remembered) throw new Error(workspaceUnrepaidMessage(maxWorkspaceBytes, remembered));
+  const ceiling = remembered ?? admitted;
+  await rememberCeiling(dataDir, workspaceRoot, ceiling);
+  return { ceiling, recovery: true, whileRunning: admitted, paths: new Set(snapshot.keys()) };
+}
+
+/**
+ * Applies an execution's limit once its process has ended. It is also called
+ * when the run itself failed, so that a stopped recovery execution keeps
+ * nothing it created either.
+ *
+ * A workspace within its limit is accepted. A recovery execution that left the
+ * workspace smaller than its remembered size lowers that size.
+ *
+ * One that left the workspace above its limit fails. In a recovery execution
+ * the files it created are then removed, so a refused attempt to add content
+ * cannot make the workspace larger. What it changed in files that already
+ * existed stays, because the Runner has no copy of their earlier content: the
+ * workspace is then above its remembered size, and `workspaceLimitFor` admits
+ * no further execution in it until the excess is removed.
+ */
+export async function settleWorkspace(dataDir: string, workspaceRoot: string, limit: WorkspaceLimit): Promise<void> {
+  if (limit.ceiling === 0) return;
+  const after = await workspaceSnapshot(workspaceRoot);
+  const remaining = snapshotUsage(after);
+  if (remaining <= limit.ceiling) {
+    if (limit.recovery) await rememberCeiling(dataDir, workspaceRoot, Math.min(limit.ceiling, remaining));
+    return;
+  }
+  if (!limit.recovery) throw new Error(workspaceOverQuotaMessage(limit.ceiling));
+  const created = [...after.keys()].filter((path) => !limit.paths.has(path));
+  for (const path of created) {
+    const target = resolve(workspaceRoot, ...path.split("/"));
+    // A snapshot path is relative to the workspace, so this holds for each of them.
+    if (!relative(workspaceRoot, target).startsWith("..")) await rm(target, { force: true });
+  }
+  const unrepaid = created.length === 0 || snapshotUsage(await workspaceSnapshot(workspaceRoot)) > limit.ceiling;
+  throw new Error(workspaceRecoveryLimitMessage(limit.ceiling, created.length, unrepaid));
+}
+
+/**
+ * Runs an execution's process under its workspace limit. The limit is applied
+ * when the process has ended, and also when the run fails, so that nothing a
+ * recovery execution created is kept because the run was stopped.
+ */
+async function runWithinWorkspaceLimit<T>(
+  dataDir: string,
+  workspaceRoot: string,
+  limit: WorkspaceLimit,
+  run: () => Promise<T>,
+): Promise<T> {
+  let result: T;
+  try {
+    result = await run();
+  } catch (error) {
+    await settleWorkspace(dataDir, workspaceRoot, limit).catch(() => undefined);
+    throw error;
+  }
+  await settleWorkspace(dataDir, workspaceRoot, limit);
+  return result;
 }
 
 const LOCAL_PYTHON_PACKAGES_MOUNT = "/opt/sciencediscovery-python-packages";
@@ -770,7 +1013,7 @@ async function runSandboxed(
   workspaceRoot: string,
   signal: AbortSignal | undefined,
   timeoutLabel: string,
-  maxWorkspaceBytes: number,
+  limit: WorkspaceLimit,
   maxOutputBytes: number,
   seccompVariant: SeccompVariant = "baseline",
   onOutput?: (stream: "stdout" | "stderr", chunk: Buffer) => void,
@@ -816,13 +1059,21 @@ async function runSandboxed(
       // descendant that inherited stdout/stderr keeps them open. Its own exit
       // is the outcome; whatever output already arrived stays, and a paused
       // stream still holds its buffered bytes.
+      // A process that died by a signal has no exit code. Unless something asked
+      // for the stop, which keeps its own reason (a cancel, a timeout or the
+      // quota), the signal is the outcome and is reported as a termination. It
+      // must not be dressed up as an ordinary exit 1 (#2278).
+      const termination = (): Error | undefined =>
+        child?.exitCode === null && child.signalCode !== null && stopError === undefined
+          ? new Error(`${timeoutLabel} was terminated by signal ${child.signalCode}`)
+          : undefined;
       const settleExited = () => {
         if (settled || !child) return;
         stdout += stdoutDecoder.write(drainPaused(child.stdout));
         stderr += stderrDecoder.write(drainPaused(child.stderr));
         // A normal exit is the outcome, including exit 0. A signal leaves
         // exitCode null, so the abort, quota, or timeout reason still wins.
-        finish(child.exitCode !== null ? undefined : stopError, child.exitCode ?? 1);
+        finish(termination() ?? (child.exitCode !== null ? undefined : stopError), child.exitCode ?? 1);
       };
       const stop = (error: Error) => {
         stopError ??= error;
@@ -856,14 +1107,16 @@ async function runSandboxed(
             }
           }, timeoutMs)
         : undefined;
-      const quotaTimer = maxWorkspaceBytes > 0
+      const quotaTimer = limit.whileRunning > 0
         ? setInterval(() => {
             if (checkingQuota || settled) return;
             checkingQuota = true;
             void workspaceUsageBytes(workspaceRoot)
               .then((bytes) => {
-                if (bytes > maxWorkspaceBytes && !settled) {
-                  stop(new Error(workspaceQuotaExceededMessage(maxWorkspaceBytes)));
+                if (bytes > limit.whileRunning && !settled) {
+                  stop(new Error(limit.recovery
+                    ? workspaceRecoveryLimitMessage(limit.ceiling, 0, false)
+                    : workspaceQuotaExceededMessage(limit.ceiling)));
                 }
               })
               .catch((error: Error) => {
@@ -889,7 +1142,7 @@ async function runSandboxed(
           // Leave the streams paused so the buffered bytes are still readable.
           stdout += stdoutDecoder.write(drainPaused(child.stdout));
           stderr += stderrDecoder.write(drainPaused(child.stderr));
-          finish(stopError, child.exitCode ?? 1);
+          finish(termination() ?? stopError, child.exitCode ?? 1);
           return;
         }
         child.stdout.on("data", (chunk: Buffer) => {
@@ -903,13 +1156,27 @@ async function runSandboxed(
           stderr = next.text;
         });
         child.once("exit", () => {
-          // Normally `close` follows within a tick. A descendant holding the
-          // inherited stdio pipes can delay it indefinitely, so treat the
-          // observed exit as the terminal event after a bounded grace period.
+          // Nothing a sandboxed execution starts may outlive it. A background
+          // process used to keep the output pipes open and to go on writing the
+          // workspace after its version was committed (#2278). Bubblewrap ended
+          // it with the PID namespace; Seatbelt and "none" had nothing. With the
+          // command gone, the rest of its process group is killed, and what it
+          // already wrote to the pipes is still read to the end. The authorized
+          // direct shell carries no `sandbox` marker and keeps its own contract.
+          if (launch.sandbox !== undefined && sandboxProcessGroups.has(started)) {
+            try {
+              killSandboxProcess(started);
+            } catch {
+              // The group could not be signalled; the timer below still bounds the wait.
+            }
+          }
+          // Normally `close` follows within a tick. A descendant that escaped the
+          // group by starting its own session can delay it indefinitely, so treat
+          // the observed exit as the terminal event after a bounded grace period.
           exitTimer ??= setTimeout(settleExited, graceMs);
         });
         child.once("error", (error) => finish(error));
-        child.once("close", (code) => finish(stopError, code ?? 1));
+        child.once("close", (code) => finish(termination() ?? stopError, code ?? 1));
         // The sandbox can already be gone by the time its payload is written —
         // that is what an aborted or crashed execution looks like from here.
         // A stream error with no listener becomes an uncaught exception, so a
@@ -1324,11 +1591,9 @@ export interface PreparedSandboxOptions {
 }
 
 /**
- * [windows-desktop] direct (unsandboxed) launch. The child inherits the
- * host environment — Windows processes need SystemRoot & co. — with the conda
- * activation paths prepended to PATH (: win-64 interpreters
- * delay-load DLLs from Library\bin) and the operator's own Python overrides
- * stripped so they cannot leak into the managed environment.
+ * A direct launch carries the OS variables required by Windows processes and
+ * the Conda activation paths. Runner credentials and other host variables
+ * stay out of both the child and its persisted environment snapshot.
  */
 function buildDirectLaunch(options: {
   chdir: string;
@@ -1341,27 +1606,13 @@ function buildDirectLaunch(options: {
 }): SandboxLaunch {
   const env: Record<string, string> = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (value !== undefined) env[name] = value;
-  }
-  // Windows environment variables are case-insensitive ("Path" vs "PATH").
-  const strip = (target: string) => {
-    for (const name of Object.keys(env)) {
-      if (name.toUpperCase() === target) delete env[name];
+    const system = /^(?:SYSTEMROOT|WINDIR|SYSTEMDRIVE|COMSPEC|PATHEXT|TEMP|TMP|TMPDIR|LANG|LC_[A-Z_]+|TZ)$/i.test(name);
+    const windowsProfile = process.platform === "win32"
+      && /^(?:USERPROFILE|HOMEDRIVE|HOMEPATH|APPDATA|LOCALAPPDATA|PROGRAMDATA|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432)$/i.test(name);
+    if (value !== undefined && (system || windowsProfile)) {
+      env[name] = value;
     }
-  };
-  strip("PATH");
-  strip("PYTHONHOME");
-  strip("PYTHONPATH");
-  strip("PYTHONUSERBASE");
-  // [windows-desktop] the host's proxy slots must never leak into a
-  // direct launch. A host NO_PROXY="*" (or an inherited corporate proxy)
-  // would silently bypass the egress gateway the policy selected, so every
-  // proxy slot is stripped and, when a policy is in force, rebuilt from the
-  // egress environment alone. Loopback stays direct for local services.
-  strip("HTTP_PROXY");
-  strip("HTTPS_PROXY");
-  strip("ALL_PROXY");
-  strip("NO_PROXY");
+  }
   env.PATH = options.pathEnv;
   env.HOME = options.workspaceRoot;
   if (options.language === "python") env.PYTHONNOUSERSITE = "1";
@@ -1499,6 +1750,16 @@ export function sandboxCommandPath(launch: SandboxLaunch, linuxPath: string, hos
 
 const sandboxProcessGroups = new WeakSet<ChildProcessWithoutNullStreams>();
 
+/**
+ * Give a child the process group Node created for it (`detached: true`), so that
+ * a kill reaches everything the child starts and not only the child. POSIX only:
+ * Windows has no process groups, and its terminateTree walks the process tree.
+ */
+function ownProcessGroup(child: ChildProcessWithoutNullStreams): void {
+  sandboxProcessGroups.add(child);
+  child.once("close", () => sandboxProcessGroups.delete(child));
+}
+
 /** Bytes still sitting in a paused stream after the process has already exited. */
 function drainPaused(stream: Readable): Buffer {
   if (stream.readableFlowing) return Buffer.alloc(0);
@@ -1573,18 +1834,26 @@ export async function spawnSandboxProcess(
   closeFilter: (handle: FileHandle) => Promise<void> = (handle) => handle.close(),
 ): Promise<ChildProcessWithoutNullStreams> {
   const kind = launch.sandbox ?? executorSandboxKind(config);
+  // On POSIX every execution leads its own process group. Seatbelt and "none"
+  // have no namespace that ends with the command, so without the group a cancel,
+  // a timeout or a stop killed the command and left what it had started running
+  // (#2278). Bubblewrap is started in the same group below.
+  const ownGroup = process.platform !== "win32";
   if (kind === "none") {
     // [windows-desktop] no namespace init, no seccomp — spawn the
     // interpreter directly. killSandboxProcess routes this through
     // terminateTree (taskkill /T on win32), so timeout/abort still work.
     try {
       await assertLaunchPaths(launch, launch.executable!);
-      return spawn(launch.executable!, [...launch.commandPrefix, ...commandArguments], {
+      const child = spawn(launch.executable!, [...launch.commandPrefix, ...commandArguments], {
         cwd: launch.hostCwd,
         env: launch.env,
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
+        ...(ownGroup ? { detached: true } : {}),
       }) as ChildProcessWithoutNullStreams;
+      if (ownGroup) ownProcessGroup(child);
+      return child;
     } catch (error) {
       await launch.cleanup?.().catch(() => undefined);
       throw error;
@@ -1596,7 +1865,7 @@ export async function spawnSandboxProcess(
       filter = await open(await ensureSeccompFilter(config.dataDir, seccompVariant), "r");
     }
     await assertLaunchPaths(launch, launch.executable ?? config.bwrapPath);
-    const processGroup = kind === "bubblewrap";
+    const processGroup = ownGroup;
     const child = spawn(launch.executable ?? config.bwrapPath, [
       // Node establishes a new session before exec. Keep bwrap's namespace init
       // in that group: --new-session would move it out of reach of group kill.
@@ -1609,10 +1878,7 @@ export async function spawnSandboxProcess(
       env: launch.sandbox === "seatbelt" ? launch.env : undefined,
       stdio: filter ? ["pipe", "pipe", "pipe", filter.fd] : ["pipe", "pipe", "pipe"],
     }) as ChildProcessWithoutNullStreams;
-    if (processGroup) {
-      sandboxProcessGroups.add(child);
-      child.once("close", () => sandboxProcessGroups.delete(child));
-    }
+    if (processGroup) ownProcessGroup(child);
     // Do not await this close. A missing device node makes bwrap exit in the
     // same turn, and that close event is delivered while the fd close is in
     // flight. Waiting here returns the child only after the caller can no
@@ -1637,12 +1903,13 @@ export async function executePython(
 ): Promise<PythonExecutionResult> {
   const language: ScientificLanguage = request.language ?? "python";
   const kernelMode = request.kernelMode ?? "ephemeral";
+  if (request.workspaceExternalRoot) await assertExternalWorkspaceGrant(config.dataDir, request.workspaceExternalRoot);
   if (!request.code.trim()) throw new Error(`${language === "python" ? "Python" : "R"} code is required`);
   if (!request.executionId?.trim()) throw new Error("Execution ID is required");
   if (kernelMode !== "ephemeral") throw new Error("Persistent execution requires the kernel manager");
   const baseNetworkAccess = epochSandboxNetworkAccess(request.permissionEpoch);
   // One execution owns this gateway. A shared policy gateway cannot attribute denials.
-  const networkAccess = baseNetworkAccess.mode === "none" ? baseNetworkAccess : {
+  const networkAccess = baseNetworkAccess.mode === "none" && executorSandboxKind(config) === "bubblewrap" ? baseNetworkAccess : {
     ...baseNetworkAccess, revision: `${baseNetworkAccess.revision}:execution:${randomUUID()}`,
   };
   try {
@@ -1652,18 +1919,22 @@ export async function executePython(
     throw new Error("M1 runner accepts exactly one read-write workspace mount");
   }
 
-  const maxWorkspaceBytes = resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes");
+  const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes"), request);
   const maxOutputBytes = resolveQuotaBytes(request.maxOutputBytes, config.maxOutputBytes, "maxOutputBytes");
-  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, config.extraWorkspaceRoots);
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(config, request));
+  const workspaceLimit = await workspaceLimitFor(config.dataDir, workspaceRoot, maxWorkspaceBytes);
   const readOnlyWorkspaceRoot = request.readOnlyWorkspaceRoot
-    ? await validatedWorkspace(config.dataDir, request.readOnlyWorkspaceRoot, config.extraWorkspaceRoots)
+    ? await validatedWorkspace(config.dataDir, request.readOnlyWorkspaceRoot, authorizedWorkspaceRoots(config, request))
     : undefined;
   const skillRoots = await resolveSandboxSkillRoots(config.dataDir, workspaceRoot, request.skillPackagesRoot);
   const before = request.explicitHandoff ? new Map<string, string>() : await workspaceSnapshot(workspaceRoot);
   const startedAt = new Date().toISOString();
-  const runtime = environmentStore?.capability.available
-    ? environmentStore.resolveRuntime(request.environmentRevisionId, language)
+  const runtime = environmentStore
+    ? typeof environmentStore.resolveRuntimeForRequest === "function"
+      ? environmentStore.resolveRuntimeForRequest(request.environmentRevisionId, language)
+      : environmentStore.capability.available
+        ? environmentStore.resolveRuntime(request.environmentRevisionId, language)
+        : undefined
     : undefined;
   if (!runtime && language !== "python") {
     throw new Error("R execution requires the scientific environment capability");
@@ -1684,7 +1955,9 @@ export async function executePython(
   }
   // Host interpreter masks are bwrap bind arguments; Seatbelt and direct
   // execution never consume them, and /usr/bin does not exist on Windows.
-  const hostInterpreterMasks = runtime && sandbox === "bubblewrap" ? await hostInterpreterMaskArguments() : [];
+  const hostInterpreterMasks = runtime && sandbox === "bubblewrap"
+    ? await hostInterpreterMaskArguments("/usr/bin", new Set([await realpath(runtime.interpreterPath)]))
+    : [];
   const hostRuntimeSupport = await resolveHostRuntimeSupport(config.dataDir);
   const localPythonPackages = !runtime && language === "python"
     ? await localPythonPackagePath(config)
@@ -1712,7 +1985,7 @@ export async function executePython(
     chdir: await resolveProfileChdir(envProfile, workspaceBinds, workspaceRoot, readOnlyWorkspaceRoot),
     egress,
     environmentBinds: runtime
-      ? environmentPrefixBindArguments(runtime.prefixPath)
+      ? environmentPrefixBindArguments(runtime.prefixPath, runtime.writable === true)
       : localPythonPackageBindArguments(localPythonPackages),
     environmentPaths: [
       ...(runtime ? [runtime.prefixPath] : []),
@@ -1757,7 +2030,7 @@ export async function executePython(
     ] : ["--vanilla", "--slave"]),
   ];
 
-  const processResult = await runSandboxed(
+  const processResult = await runWithinWorkspaceLimit(config.dataDir, workspaceRoot, workspaceLimit, () => runSandboxed(
     config,
     launch,
     commandArguments,
@@ -1766,11 +2039,10 @@ export async function executePython(
     workspaceRoot,
     signal,
     language === "python" ? "Python execution" : "R execution",
-    maxWorkspaceBytes,
+    workspaceLimit,
     maxOutputBytes,
     seccompVariantFor(networkAccess, Boolean(npu)),
-  );
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  ));
 
   const after = request.explicitHandoff ? new Map<string, string>() : await workspaceSnapshot(workspaceRoot);
   const createdFiles = [...after.keys()].filter((path) => !before.has(path)).toSorted();
@@ -1804,7 +2076,7 @@ export async function executePython(
     workingDirectory: launch.hostCwd ?? launch.chdir,
   };
   } finally {
-    if (networkAccess.mode !== "none") await gateways?.release(networkAccess.revision);
+    if (networkAccess !== baseNetworkAccess) await gateways?.release(networkAccess.revision);
   }
 }
 
@@ -1819,11 +2091,12 @@ export async function executeShell(
   environmentStore?: Pick<EnvironmentStore, "capability" | "resolveRuntime">,
   expectedEnvironmentRevisionId?: string,
 ): Promise<ShellExecutionResult> {
+  if (request.workspaceExternalRoot) await assertExternalWorkspaceGrant(config.dataDir, request.workspaceExternalRoot);
   if (!request.code.trim()) throw new Error("Shell code is required");
   if (!request.executionId?.trim()) throw new Error("Execution ID is required");
   const baseNetworkAccess = epochSandboxNetworkAccess(request.permissionEpoch);
   // One execution owns this gateway. A shared policy gateway cannot attribute denials.
-  const networkAccess = baseNetworkAccess.mode === "none" ? baseNetworkAccess : {
+  const networkAccess = baseNetworkAccess.mode === "none" && executorSandboxKind(config) === "bubblewrap" ? baseNetworkAccess : {
     ...baseNetworkAccess, revision: `${baseNetworkAccess.revision}:execution:${randomUUID()}`,
   };
   try {
@@ -1838,17 +2111,19 @@ export async function executeShell(
     // POSIX/darwin Provider A has no managed shell contract: it uses the host
     // /bin/bash, exactly as the Seatbelt path does, and only borrows a managed
     // environment's activation paths so its interpreter resolves.
-    return await (process.platform === "win32"
-      ? executeEnvironmentShell(config, request, signal, envProfile, gateways, runtime, onOutput, environmentStore)
-      : executeHostShell(config, request, signal, envProfile, gateways, runtime, onOutput));
+    const egress = await prepareSandboxEgress(config.dataDir, networkAccess, gateways, "none", request.sandboxEgressProxy);
+    const result = await (process.platform === "win32"
+      ? executeEnvironmentShell(config, request, signal, envProfile, egress, runtime, onOutput, environmentStore)
+      : executeHostShell(config, request, signal, envProfile, egress, runtime, onOutput));
+    return { ...result, networkDeniedHosts: await gateways?.deniedHosts(networkAccess.revision) };
   }
 
-  const maxWorkspaceBytes = resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes");
+  const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes"), request);
   const maxOutputBytes = resolveQuotaBytes(request.maxOutputBytes, config.maxOutputBytes, "maxOutputBytes");
-  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, config.extraWorkspaceRoots);
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(config, request));
+  const workspaceLimit = await workspaceLimitFor(config.dataDir, workspaceRoot, maxWorkspaceBytes);
   const readOnlyWorkspaceRoot = request.readOnlyWorkspaceRoot
-    ? await validatedWorkspace(config.dataDir, request.readOnlyWorkspaceRoot, config.extraWorkspaceRoots)
+    ? await validatedWorkspace(config.dataDir, request.readOnlyWorkspaceRoot, authorizedWorkspaceRoots(config, request))
     : undefined;
   const skillRoots = await resolveSandboxSkillRoots(config.dataDir, workspaceRoot, request.skillPackagesRoot);
   const before = request.explicitHandoff ? new Map<string, string>() : await workspaceSnapshot(workspaceRoot);
@@ -1894,7 +2169,7 @@ export async function executeShell(
     npu,
     chdir,
     egress: await prepareSandboxEgress(config.dataDir, networkAccess, gateways, sandbox, request.sandboxEgressProxy),
-    environmentBinds: runtime ? environmentPrefixBindArguments(runtime.prefixPath) : localPythonPackageBindArguments(localPythonPackages),
+    environmentBinds: runtime ? environmentPrefixBindArguments(runtime.prefixPath, runtime.writable === true) : localPythonPackageBindArguments(localPythonPackages),
     environmentPaths: [
       ...(runtime ? [runtime.prefixPath] : []),
       ...(runtime ? [] : localPythonPackages ? [localPythonPackages] : []),
@@ -1933,7 +2208,7 @@ export async function executeShell(
     "-s",
   ];
 
-  const processResult = await runSandboxed(
+  const processResult = await runWithinWorkspaceLimit(config.dataDir, workspaceRoot, workspaceLimit, () => runSandboxed(
     config,
     launch,
     commandArguments,
@@ -1942,12 +2217,11 @@ export async function executeShell(
     workspaceRoot,
     signal,
     "Shell execution",
-    maxWorkspaceBytes,
+    workspaceLimit,
     maxOutputBytes,
     seccompVariantFor(networkAccess, Boolean(npu)),
     onOutput,
-  );
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  ));
   // Every shim invocation prints the same Xcode cache warnings (#1799). They
   // never change the exit code, so they are removed before the model reads
   // stderr and reported once through the diagnostic instead.
@@ -1984,7 +2258,7 @@ export async function executeShell(
     workingDirectory: launch.hostCwd ?? launch.chdir,
   };
   } finally {
-    if (networkAccess.mode !== "none") await gateways?.release(networkAccess.revision);
+    if (networkAccess !== baseNetworkAccess) await gateways?.release(networkAccess.revision);
   }
 }
 
@@ -2035,25 +2309,24 @@ export async function executeDirectShell(
   const cwd = resolve(workspaceRoot, canonicalCwd);
   const maxWorkspaceBytes = resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes");
   const maxOutputBytes = resolveQuotaBytes(request.maxOutputBytes, config.maxOutputBytes, "maxOutputBytes");
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  const workspaceLimit = await workspaceLimitFor(config.dataDir, workspaceRoot, maxWorkspaceBytes);
   const before = request.explicitHandoff ? new Map<string, string>() : await workspaceSnapshot(workspaceRoot);
   const startedAt = new Date().toISOString();
   // Do not inject Runner service credentials into the process environment. Host
   // filesystem/network access is still unrestricted and is disclosed at consent.
   const env = { PATH: "/usr/bin:/bin", HOME: userInfo().homedir, LANG: "C.UTF-8", PYTHONUNBUFFERED: "1" };
   const launch: SandboxLaunch = { args: [], chdir: cwd, commandPrefix: [], env };
-  const result = await runSandboxed(config, launch, [], request.code,
+  const result = await runWithinWorkspaceLimit(config.dataDir, workspaceRoot, workspaceLimit, () => runSandboxed(config, launch, [], request.code,
     executionTimeoutMs(request.executionTimeoutMs, config.execTimeoutMs), workspaceRoot, signal,
-    "Direct shell execution", maxWorkspaceBytes, maxOutputBytes, "baseline", onOutput, async () => {
+    "Direct shell execution", workspaceLimit, maxOutputBytes, "baseline", onOutput, async () => {
       signal.throwIfAborted();
       const child = spawn("/bin/bash", ["--noprofile", "--norc", "-euo", "pipefail", "-s"],
         { cwd, env, detached: true, stdio: ["pipe", "pipe", "pipe"] });
       sandboxProcessGroups.add(child);
       child.once("close", () => sandboxProcessGroups.delete(child));
       return child;
-    });
+    }));
   const diagnostic = shellFailureDiagnostic(result.exitCode, result.stderr, "none");
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
   const after = request.explicitHandoff ? new Map<string, string>() : await workspaceSnapshot(workspaceRoot);
   // The direct host shell reaches the same shims as `runDirectShell`; this
   // exit builds its own result, so it strips on its own too (#2058).
@@ -2082,7 +2355,7 @@ async function executeEnvironmentShell(
   request: ShellExecutionRequest,
   signal: AbortSignal | undefined,
   envProfile: SessionEnvProfile | undefined,
-  gateways: EgressGatewayRegistry | undefined,
+  egress: SandboxEgress | undefined,
   runtime: import("./environment-store.js").EnvironmentRuntime | undefined,
   onOutput: ((stream: "stdout" | "stderr", chunk: Buffer) => void) | undefined,
   environmentStore: Pick<EnvironmentStore, "capability" | "resolveRuntime"> | undefined,
@@ -2103,7 +2376,7 @@ async function executeEnvironmentShell(
       + `(expected at ${shellPath}). Recreate or update the starter environment to add it.`,
     );
   }
-  return await runDirectShell(config, request, signal, envProfile, gateways, onOutput, {
+  return await runDirectShell(config, request, signal, envProfile, egress, onOutput, {
     environmentRevisionId: resolved.revision.id,
     executable: shellPath,
     pathEnv: [
@@ -2125,7 +2398,7 @@ async function executeHostShell(
   request: ShellExecutionRequest,
   signal: AbortSignal | undefined,
   envProfile: SessionEnvProfile | undefined,
-  gateways: EgressGatewayRegistry | undefined,
+  egress: SandboxEgress | undefined,
   runtime: import("./environment-store.js").EnvironmentRuntime | undefined,
   onOutput: ((stream: "stdout" | "stderr", chunk: Buffer) => void) | undefined,
 ): Promise<ShellExecutionResult> {
@@ -2137,7 +2410,7 @@ async function executeHostShell(
       `Shell execution on the direct-execution provider requires an executable ${executable} on this host`,
     );
   }
-  return await runDirectShell(config, request, signal, envProfile, gateways, onOutput, {
+  return await runDirectShell(config, request, signal, envProfile, egress, onOutput, {
     environmentRevisionId: runtime?.revision.id ?? SYSTEM_SHELL_ENVIRONMENT_REVISION_ID,
     executable,
     pathEnv: [
@@ -2164,14 +2437,15 @@ async function runDirectShell(
   request: ShellExecutionRequest,
   signal: AbortSignal | undefined,
   envProfile: SessionEnvProfile | undefined,
-  gateways: EgressGatewayRegistry | undefined,
+  egress: SandboxEgress | undefined,
   onOutput: ((stream: "stdout" | "stderr", chunk: Buffer) => void) | undefined,
   source: DirectShellSource,
 ): Promise<ShellExecutionResult> {
-  const maxWorkspaceBytes = resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes");
+  if (request.workspaceExternalRoot) await assertExternalWorkspaceGrant(config.dataDir, request.workspaceExternalRoot);
+  const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(request.maxWorkspaceBytes, config.maxWorkspaceBytes, "maxWorkspaceBytes"), request);
   const maxOutputBytes = resolveQuotaBytes(request.maxOutputBytes, config.maxOutputBytes, "maxOutputBytes");
-  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, config.extraWorkspaceRoots);
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
+  const workspaceRoot = await validatedWorkspace(config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(config, request));
+  const workspaceLimit = await workspaceLimitFor(config.dataDir, workspaceRoot, maxWorkspaceBytes);
   const before = await workspaceSnapshot(workspaceRoot);
   const startedAt = new Date().toISOString();
   const networkAccess = epochSandboxNetworkAccess(request.permissionEpoch);
@@ -2186,7 +2460,6 @@ async function runDirectShell(
     if (!(await stat(directory)).isDirectory()) throw new Error("cwd must be a directory");
     chdir = directory;
   }
-  const egress = await prepareSandboxEgress(config.dataDir, networkAccess, gateways, "none", request.sandboxEgressProxy);
   const launch = buildDirectLaunch({
     chdir,
     egress,
@@ -2196,7 +2469,7 @@ async function runDirectShell(
     pathEnv: source.pathEnv,
     workspaceRoot,
   });
-  const processResult = await runSandboxed(
+  const processResult = await runWithinWorkspaceLimit(config.dataDir, workspaceRoot, workspaceLimit, () => runSandboxed(
     config,
     launch,
     ["--noprofile", "--norc", "-euo", "pipefail", "-s"],
@@ -2205,13 +2478,12 @@ async function runDirectShell(
     workspaceRoot,
     signal,
     "Shell execution",
-    maxWorkspaceBytes,
+    workspaceLimit,
     maxOutputBytes,
     "baseline",
     onOutput,
-  );
+  ));
   const diagnostic = shellFailureDiagnostic(processResult.exitCode, processResult.stderr, "none");
-  await assertWorkspaceWithinQuota(workspaceRoot, maxWorkspaceBytes);
 
   const after = await workspaceSnapshot(workspaceRoot);
   const createdFiles = [...after.keys()].filter((path) => !before.has(path)).toSorted();

@@ -48,6 +48,22 @@ function tmp() {
   return mkdtempSync(join(tmpdir(), "report-html-test."));
 }
 
+// Tag-stripped view of the report. Several assertions look for a PHRASE that
+// the renderer wraps in inline markup (不是 sits inside a <b>), so matching
+// against raw HTML fails on the tags between the words and would pass only
+// because the sentence happened to be unformatted.
+function stripTags(html) {
+  return html
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/g, " ")
+    // Component keys carry "->" (idle:enqueue->schedule) and the renderer
+    // escapes the ">", so an unescaped view is what the text assertions need.
+    .replace(/&gt;/g, ">")
+    .replace(/&lt;/g, "<")
+    .replace(/&amp;/g, "&")
+    .replace(/\s+/g, " ");
+}
+
 const SIZE_OK = {
   machine: "ci-test", generatedAt: "t", kind: "size", installer: { mb: 554.2 },
   platform: "darwin", rows: [{ component: "installer", durationMs: 554.2, verdict: "ok", budget: 830, sessionKind: "size" }],
@@ -126,8 +142,26 @@ test("F24: a size doc carrying a not-judged row (exit 3) does not wear a green b
     // the CARD badge lives in the header — a row's own ok badge (installer
     // judged ok) is legitimate; the card-level verdict must carry the worst.
     const header = sizeCard.split("<table>")[0];
-    assert.ok(header.includes("未测量"), "the card badge must be not-judged, not 通过");
+    // The badge is pinned by its COLOUR and by what it must NOT say — never by
+    // the wording it happens to use. The property this test exists for is "an
+    // exit-3 card must not read green", which the colour carries; the label is a
+    // naming decision that has already changed once (未测量 -> 未判定, so the same
+    // verdict key does not wear two names across the two reports). Asserting the
+    // literal string would fail on that rename while the guarded property was
+    // untouched — the same trap as F22, where asserting a variable's NAME
+    // proved nothing about the behaviour behind it.
+    //
+    // There is deliberately NO assertion that the badge says 未判定: it would sit
+    // ahead of the 未测量 one and mask it, so a regression to 未测量 would report
+    // "names the verdict it reached" instead of the contradiction it is.
+    assert.match(header, /<span class="badge" style="background:#94a3b8/,
+      "the card badge must be the not-judged grey (#94a3b8), not 通过 green");
     assert.ok(!header.includes(">通过</span>"), "F24: an exit-3 doc with a not-judged piece must not read green at card level");
+    // And the card must NOT claim the group was never measured: it has a
+    // measured 554.2MB row under this header. 未测量 belongs to the meta line
+    // (which counts whole unmeasured groups), never to a badge over real rows.
+    assert.ok(!header.includes("未测量"),
+      "a card carrying a measured row must not be labelled 未测量 — that is the F24 contradiction, card level");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -155,7 +189,7 @@ test("F24: a single-session sessions.json still renders the ④ card as not-run 
     const cards = html.split('<section class="card"').slice(1);
     const warmCard = cards.find((s) => s.includes("④ 热启动") && !s.includes("CI 体系总览"));
     assert.ok(warmCard, "F24: the ④ card must render even when the doc holds only a first session");
-    assert.ok(warmCard.includes("无 warm 会话"), "F21: the not-run card states its reason");
+    assert.ok(warmCard.includes("未运行（单轮冒烟只测了首次初始化）"), "F21: the not-run card states its reason");
     // ⑤ judged from the first session's api rows (skipped under the no-chat exemption)
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
@@ -386,7 +420,10 @@ test("F29: the two-round smoke renders each ⑤ component ONCE — never duplica
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
     const rowsHtml = chatCard.split("<tbody>")[1];
-    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue<\/td>/g) || []).length;
+    // The component cell now carries a gloss div after the name, so the row
+    // no longer ends at `</td>` right after it. The assertion is about how
+    // many ROWS carry the component, not about the cell's inner markup.
+    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue(?:<div class="row-gloss">.*?<\/div>)?<\/td>/g) || []).length;
     assert.equal(runEnqueueRows, 1, "F29: run-enqueue appears exactly ONCE in the ⑤ table (pooling both rounds used to double it)");
     // the ⑤ rows come from ONE session only — the warm round's own
     // measurements must not leak into the ⑤ table
@@ -487,7 +524,10 @@ test("F30: a warm-round api hang never vanishes — merged into ⑤ and counted 
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
     const rowsHtml = chatCard.split("<tbody>")[1];
-    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue<\/td>/g) || []).length;
+    // The component cell now carries a gloss div after the name, so the row
+    // no longer ends at `</td>` right after it. The assertion is about how
+    // many ROWS carry the component, not about the cell's inner markup.
+    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue(?:<div class="row-gloss">.*?<\/div>)?<\/td>/g) || []).length;
     assert.equal(runEnqueueRows, 1, "merged: one row per component");
     assert.ok(chatCard.includes("超时/超标"), "the hang verdict wins the merge");
   } finally {
@@ -545,7 +585,10 @@ test("maintainer-round: the warm round's no-chat skipped never buries the first 
     const chatCard = cards.find((s) => s.includes("⑤ 首对话"));
     assert.ok(chatCard, "the ⑤ card renders");
     const rowsHtml = chatCard.split("<tbody>")[1];
-    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue<\/td>/g) || []).length;
+    // The component cell now carries a gloss div after the name, so the row
+    // no longer ends at `</td>` right after it. The assertion is about how
+    // many ROWS carry the component, not about the cell's inner markup.
+    const runEnqueueRows = (rowsHtml.match(/<tr>\s*<td>run-enqueue(?:<div class="row-gloss">.*?<\/div>)?<\/td>/g) || []).length;
     assert.equal(runEnqueueRows, 1, "merged: one row per component");
     assert.ok(chatCard.includes("310"), "the first round's measured duration renders");
     assert.ok(chatCard.includes("first 轮判定（warm 轮 skipped）"), "the warm round's exemption is noted, not laundered into the verdict");
@@ -1345,19 +1388,19 @@ test("win chain: perf-local-metrics-win.ps1 writes the same contract (D3 JSONs, 
   const ps1 = readFileSync(join(here, "scripts", "perf-local-metrics-win.ps1"), "utf8");
   // the FIVE-step chain drives the win twins of the gates the CI win job
   // runs, plus the smoke the CI macOS job owns — the full six metrics
-  assert.ok(ps1.includes("perf-install-gate-win.ps1"), "step 1: the win install gate (NSIS /S)");
-  assert.ok(ps1.includes("perf-size-gate.mjs"), "step 2: the size gate (node, platform-shared)");
+  assert.ok(ps1.includes("perf-2-install-duration-win.ps1"), "step 1: the win install gate (NSIS /S)");
+  assert.ok(ps1.includes("perf-1-installer-size.mjs"), "step 2: the size gate (node, platform-shared)");
   assert.ok(ps1.includes("perf-smoke-win.ps1"), "step 3: the win smoke — the ③④⑤ session chain on real win hardware");
-  assert.ok(ps1.includes("perf-uninstall-check-win.ps1"), "step 4: the win residue check — the user's explicit ask: win needs uninstall");
+  assert.ok(ps1.includes("perf-6-uninstall-residue-win.ps1"), "step 4: the win residue check — the user's explicit ask: win needs uninstall");
   assert.ok(ps1.includes("perf-report-html.mjs"), "step 5: the report renderer (one renderer for both platforms)");
   // the D3 collection contract: the same JSON dir + machine tag plumbing
   assert.ok(ps1.includes("SD_PERF_JSON_DIR"), "the D3 JSON dir env is set for every gate");
   assert.ok(ps1.includes("SD_PERF_MACHINE"), "the machine tag rides every JSON — the trend chain splits mac/win curves on it");
   assert.ok(/perf-local\\?\$?stamp/.test(ps1) || ps1.includes("perf-local"), "output lands under release/perf-local/<stamp> — the same sibling-scan chain");
-  // the residue hand-off rides the smoke's smoke-paths.json (the mac
+  // the residue hand-off rides the smoke's scan-targets file (the mac
   // chain's exact flow) — the checker sweeps the smoke's throwaway paths
   // by reference, never the checker's own argv
-  assert.ok(ps1.includes("smoke-paths.json"), "the residue check feeds off smoke-paths.json (the D7 hand-off)");
+  assert.ok(ps1.includes("perf-6-residue-scan-targets-win.json"), "the residue check feeds off the scan-targets hand-off (D7)");
   assert.ok(/-PathsFrom/.test(ps1), "the residue check reads the hand-off via -PathsFrom (F16: the swept paths never ride argv)");
   // a gate failing never aborts the chain (the mac chain's contract)
   assert.ok(ps1.includes("chain continues"), "a red gate is recorded, the chain still runs");
@@ -1376,6 +1419,10 @@ test("win chain: perf-local-metrics-win.ps1 writes the same contract (D3 JSONs, 
 test("win smoke: perf-smoke-win.ps1 keeps the mac smoke's rails and chat chain (static contract)", () => {
   const ps1 = readFileSync(join(here, "scripts", "perf-smoke-win.ps1"), "utf8");
   const mac = readFileSync(join(here, "scripts", "perf-smoke-mac.sh"), "utf8");
+  // rail 3 is sliced out by several assertions below, so the slice is taken in
+  // one place — a second copy of the same indexOf pair could drift from the
+  // first and quietly assert against a different region.
+  const rail3For = (src) => src.slice(src.indexOf("# --- rail 3"), src.indexOf("# --- throwaway dirs"));
 
   // rail 1: wizard state backup/seed/restore — the real %APPDATA% user
   // state, seeded step=done + a throwaway dataDir, restored on every exit
@@ -1397,6 +1444,151 @@ test("win smoke: perf-smoke-win.ps1 keeps the mac smoke's rails and chat chain (
   // rail 3: single-instance preflight
   assert.ok(/Get-Process -Name "ScienceDiscovery"/.test(ps1), "rail 3: running-instance preflight (single-instance lock)");
   assert.ok(/SD_SMOKE_SKIP_LOCK/.test(ps1), "rail 3: SD_SMOKE_SKIP_LOCK=1 bypass for mock runs");
+
+  // rail 3, what it must NOT do: treat the installer's own detached probes as a
+  // running app. installer.nsh launches this very exe in ELECTRON_RUN_AS_NODE
+  // mode (probe 3 at :749, probe 5 at :816, install_prewarm_sentinel.ps1:90), and
+  // D5 exits on the installer PROCESS while they live on — so the first Windows
+  // CI job that ever reached this step died on "a ScienceDiscovery instance is
+  // already running (pid 7848)" (run 48703667908). A name-only match is the
+  // defect; these pin that the probes are told apart from a real instance.
+  //
+  // The classification is deliberately one-sided. Probe 5's own script name is
+  // the only argv that is safely a probe: probe 3 and the sentinel launch the
+  // BARE exe, which is exactly what a user double-clicking the app produces, so
+  // "bare exe" must keep counting as real — letting it through would reintroduce
+  // the launch losing the single-instance lock, which is the thing rail 3 exists
+  // to prevent. Unreadable command lines count as real for the same reason.
+  assert.ok(/frozen-verify-probe\\\.cjs/.test(ps1),
+    "rail 3: the installer's frozen-verify probe is recognised by its own script argument");
+  assert.ok(/Get-CimInstance Win32_Process/.test(ps1),
+    "rail 3: the probe's argv is read from Win32_Process (a parent cannot read a child's environment)");
+  assert.ok(/SD_SMOKE_PROBE_WAIT_MS/.test(ps1),
+    "rail 3: the wait for the detached probes is bounded and configurable");
+  // F22: the env var's NAME being present says nothing about whether the wait is
+  // still bounded — the name also appears in the file's own header docs and in
+  // the TryParse, so deleting the comparison outright left every suite green
+  // (measured: 95/95 on this head). What makes the wait bounded is the
+  // comparison INSIDE the loop, and only that can be asserted. Without it a
+  // same-named process that never exits polls every 2s until the job times out,
+  // instead of failing after 180s with a message that names the pid.
+  const waitLoop = rail3For(ps1).slice(rail3For(ps1).indexOf("while ($true)"));
+  assert.match(waitLoop, /UtcNow\s+-ge\s+\$probeDeadline/,
+    "rail 3: the probe wait must compare the clock against $probeDeadline INSIDE the while loop — the bound, not just its name");
+  // The branch body may carry statements before the break (F26 records that the
+  // bound expired), so this matches "break somewhere in the branch" rather than
+  // "break immediately after the condition". What must not regress is a
+  // deadline that is only COMPUTED: that leaves the loop polling until the job
+  // times out instead of leaving after 180s.
+  assert.match(waitLoop, /UtcNow\s+-ge\s+\$probeDeadline\s*\)\s*\{[^}]*?\bbreak\b/,
+    "rail 3: reaching the deadline must break the loop, not merely be computed");
+  // F26: the bound expiring is a real outcome — the smoke launches anyway and
+  // the probe may still be hashing inside metric 3. The comment used to claim
+  // the wait "keeps the probes' IO off metric 3" flatly, which is more than the
+  // code delivers. The code now says so at runtime: the deadline branch records
+  // that it fired, and that flag drives a line naming the contention, so a
+  // reader can tell a cold start that carried a probe's IO from one that did not.
+  assert.match(waitLoop, /UtcNow\s+-ge\s+\$probeDeadline\s*\)\s*\{\s*\$hitDeadline\s*=\s*\$true/,
+    "rail 3: taking the deadline branch must record that it fired — the contention note is driven by this flag");
+  assert.match(rail3For(ps1), /if \(\$hitDeadline\)\s*\{[\s\S]{0,600}?Write-Host[^\n]*metric 3/,
+    "rail 3: a run whose probe wait hit its bound must print that metric 3 may carry the probe's disk contention");
+  assert.ok(!/It also keeps the probes' IO off metric 3:/.test(ps1),
+    "rail 3: the comment must not state the IO guarantee unconditionally — the deadline branch is exactly the case where it does not hold");
+  // A bare exe must NOT be classified as a probe: no rule may treat "no
+  // arguments" as safe. Every `continue` that skips a process has to be one of
+  // exactly two kinds, and each has to be gated on what it claims:
+  //
+  //   1. the frozen-verify-probe one, gated on that script name;
+  //   2. the F23 one, gated on TWO independent reads agreeing the pid is gone.
+  //
+  // Counting continues alone is no longer the property — an ungated third
+  // `continue` anywhere in rail 3 would let a real instance through, which is
+  // the thing rail 3 exists to prevent.
+  const rail3 = rail3For(ps1);
+  assert.ok(rail3.length > 0, "rail 3 block must be locatable");
+  const continues = rail3.match(/continue/g) ?? [];
+  assert.equal(continues.length, 2,
+    "rail 3: exactly two skips are allowed — the frozen-verify probe and the confirmed-exited pid; any other lets a real instance through");
+  assert.ok(/frozen-verify-probe\\\.cjs'\)\s*\{[\s\S]{0,400}?continue/.test(rail3),
+    "rail 3: the probe skip must be gated on the frozen-verify-probe script name");
+  // F23's skip must not be reachable on a single signal. $null from WMI means
+  // both "the process is gone" and "this query could not read it", and the
+  // second must stay fail-closed — so the skip requires Get-Process to agree.
+  assert.match(rail3, /\$null\s+-eq\s+\$cim[\s\S]{0,400}?Get-Process\s+-Id[\s\S]{0,200}?\$null\s+-eq\s+\$still[\s\S]{0,200}?\$gone\s*=\s*\$true/,
+    "rail 3: a pid may only be dropped as exited when WMI AND Get-Process both fail to see it");
+  assert.ok(!/\$null\s+-eq\s+\$cim\s*\)\s*\{\s*\$gone\s*=\s*\$true/.test(rail3),
+    "rail 3: a single $null from WMI must never be enough to drop a process — an unreadable command line is not an exited one");
+  // F25: the two fail-closed paths the F23 commit MESSAGE claims were never
+  // pinned. Measured on this head: `catch { $gone = $true }` left all four win
+  // suites green (69/12/7/6), and so did setting $gone inside the non-null $cim
+  // branch. Both would let a real instance through — a WMI query that throws, or
+  // a process whose command line cannot be read, is exactly what rail 3 exists
+  // to catch. A commit message asserting a behaviour is not a test of it.
+  //
+  // The catch body must stay empty: a query that THROWS is an unreadable
+  // command line, which counts as real.
+  assert.match(rail3, /\}\s*catch\s*\{\s*\}/,
+    "rail 3: the catch body must stay empty — a WMI query that throws is an unreadable command line, which counts as real");
+  // And the non-null $cim branch must only read CommandLine, never conclude the
+  // process is gone: $cim existing means WMI saw it.
+  //
+  // The branch is located by LINE, not by a brace-matching regex: a lazy
+  // `[\s\S]*?\}\s*else` stops at the FIRST `}` it meets, which is the inner
+  // `if ($null -eq $still) { ... }` — so it captured that block's tail and
+  // reported the wrong region. Reading lines from the `} else {` that follows
+  // the $cim test up to the closing brace at the same indent cannot drift that
+  // way, and it fails loudly if the shape changes.
+  const rail3Lines = rail3.split("\n");
+  const cimTestAt = rail3Lines.findIndex((l) => /\$null\s+-eq\s+\$cim/.test(l));
+  assert.ok(cimTestAt >= 0, "rail 3: the $cim null test must be locatable");
+  const elseAt = rail3Lines.findIndex((l, i) => i > cimTestAt && /^\s*\}\s*else\s*\{\s*$/.test(l));
+  assert.ok(elseAt > cimTestAt, "rail 3: the non-null $cim branch must be an `else` of the $cim test");
+  // F27: this used to read a FIXED 3-line window (`slice(elseAt + 1, elseAt + 4)`),
+  // which pinned the property only for a branch that happens to be that short.
+  // Measured: two comment lines + `$cmdline = $cim.CommandLine` + `$gone = $true`
+  // on the 4th line left all 69 tests green, so "WMI seeing the process must
+  // never mark it gone" was silently lost the moment anyone extended the branch.
+  // The property belongs to the WHOLE branch, so the window is now the branch
+  // itself: scan to its own closing brace by depth, and fail loudly rather than
+  // quietly narrowing to whatever fits.
+  const elseIndent = /^\s*/.exec(rail3Lines[elseAt])[0];
+  let depth = 1; // the `{` that ends the `} else {` line
+  let closeAt = -1;
+  for (let i = elseAt + 1; i < rail3Lines.length; i += 1) {
+    const line = rail3Lines[i];
+    depth += (line.match(/\{/g) ?? []).length;
+    depth -= (line.match(/\}/g) ?? []).length;
+    if (depth === 0) { closeAt = i; break; }
+  }
+  assert.ok(closeAt > elseAt,
+    "rail 3: the non-null $cim branch must have a locatable closing brace — a branch whose extent cannot be read must not be asserted over a guessed window");
+  assert.equal(/^\s*/.exec(rail3Lines[closeAt])[0], elseIndent,
+    "rail 3: the branch must close at the same indent it opened at, or this scan is reading the wrong block");
+  const cimNonNull = rail3Lines.slice(elseAt + 1, closeAt).join("\n");
+  assert.ok(!/\$gone\s*=\s*\$true/.test(cimNonNull),
+    "rail 3: WMI seeing the process must never mark it gone — only the two-read path may");
+  assert.match(cimNonNull, /\$cmdline\s*=\s*\$cim\.CommandLine/,
+    "rail 3: a readable $cim contributes its command line to the probe check");
+
+  // ③ measures a first-install shape, so the copy must not carry the install
+  // probe's stamps. Both would change what ③ means, and which one lands depends
+  // on whether the probe finished before robocopy ran: a warm stamp demotes
+  // bootstrapPackaged to the stat+size fast tier, and an .inflight marker parks
+  // it on the L4 gate (bootstrap.ts:882-890) for up to 10s INSIDE ③. macOS has
+  // no equivalent — its install chain runs no probes and perf-smoke-mac.sh never
+  // touches a stamp — so leaving the race in place would make the Windows ③
+  // incomparable with the mac one and non-repeatable against itself.
+  assert.ok(/\.frozen-verified/.test(ps1),
+    "win smoke: the copy's install-probe stamp is removed so ③ judges the full first-install hash");
+  assert.ok(/\.frozen-verified\.inflight/.test(ps1),
+    "win smoke: the probe's inflight marker is removed too — it parks bootstrap's L4 gate inside ③");
+  // And the D5 install tree itself must be left alone: it is the install this
+  // job measured, and the probe's stamp there is what a real first launch finds.
+  const copyBlock = ps1.slice(ps1.indexOf("drop the install-time probe's stamps"), ps1.indexOf("# rail 2: the smoke's copied install logs"));
+  assert.ok(copyBlock.length > 0, "the stamp-cleanup block must be locatable");
+  assert.ok(!/installRoot/.test(copyBlock),
+    "the cleanup must touch only the smoke's COPY ($targetRoot), never the D5 install tree ($installRoot)");
+  assert.ok(/\$targetRoot/.test(copyBlock), "the cleanup operates on the copy's root");
 
   // the chat chain (⑤'s own measurement): every mac step, win spelling
   // chat 1: the HEALTH-200 regex as written in the ps1 (dots escaped PS-style)
@@ -1472,13 +1664,18 @@ test("win smoke: perf-smoke-win.ps1 keeps the mac smoke's rails and chat chain (
   assert.ok(!ps1.includes('Replace("\\\\", "/")'), "chat 5: the two-character \"\\\\\" Replace is gone — it never matched a single backslash (F55)");
   assert.ok(ps1.includes("$budgetS = [int]($budgetMsVal / 1000)"), "chat 5: the ms sum divides to seconds exactly once — FromSeconds wants seconds, a raw ms bounds ~90 h (F54)");
   assert.ok(ps1.includes("refusing the fallback"), "chat 5: an unreadable budget fails loudly — no silent 325 fallback (F54/F55)");
-  // ... and the .ps1 must still reach the reader, at BOTH sites: the
-  // chat drain bound and the warmup settle window.
+  // ... and the .ps1 must still reach the reader, at EVERY site. This stays
+  // an EXACT set, not a "contains" check: review P2 on this head was that a
+  // contract moved out of the .ps1 while the assertions stayed behind, so a
+  // site silently appearing or disappearing must turn the test red rather
+  // than pass on prose. The third site is Settle-Jw's jw-ready window (F72),
+  // which takes a session kind between the mode and the path — the regex
+  // captures the mode only, which is all this pin is about.
   const readerCalls = [...ps1.matchAll(/& node \$budgetReader "([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(
     readerCalls.sort(),
-    ["first-chat-bound", "warmup-done"],
-    `chat 5: the smoke reads the budget through read-perf-budget.cjs at both sites (found: ${readerCalls.join(", ") || "none"})`,
+    ["first-chat-bound", "jw-ready", "warmup-done"],
+    `chat 5: the smoke reads the budget through read-perf-budget.cjs at every site (found: ${readerCalls.join(", ") || "none"})`,
   );
   assert.ok(ps1.includes("WARN: cannot read the warmup budget"), "warmup: a broken read falls to the 20s floor with a WARN — the floor exists for a broken number, not a broken read (F55)");
   // F56: an empty mock log must reach the graceful failure, not an
@@ -1520,8 +1717,11 @@ test("win smoke: perf-smoke-win.ps1 keeps the mac smoke's rails and chat chain (
     /SD_SMOKE_DATA_DIR/.test(readFileSync(join(here, "scripts", "perf-local-metrics-win.ps1"), "utf8")),
     "SD_SMOKE_DATA_DIR: named in the one-click chain's Environment header too",
   );
-  assert.ok(/smoke-paths\.json/.test(ps1) && /appCopy/.test(ps1) && /dataDir/.test(ps1), "smoke-paths.json: {appCopy, dataDir} hand-off for the residue check (D7)");
-  assert.ok(/SD_PERF_JSON_DIR/.test(ps1), "SD_PERF_JSON_DIR: sessions.json lands for the report");
+  assert.ok(
+    /perf-6-residue-scan-targets-win\.json/.test(ps1) && /appCopy/.test(ps1) && /dataDir/.test(ps1),
+    "perf-6-residue-scan-targets-win.json: {appCopy, dataDir} hand-off for the residue check (D7)",
+  );
+  assert.ok(/SD_PERF_JSON_DIR/.test(ps1), "SD_PERF_JSON_DIR: the session docs land for the report");
 
   // exit codes: gate codes pass through; smoke-specific codes documented
   assert.ok(/exit \$LASTEXITCODE/.test(ps1), "the gate's exit code passes through untouched");
@@ -1591,6 +1791,151 @@ test("smoke rounds: both rounds settle for the warmup pair before killing the ap
   }
 });
 
+// --- F72: warmup-done does NOT imply jw finished. The gate derives jw-ready
+// from spawn-jw-app -> IS-UP (lib/parse-perf-timeline.mjs:238), and IS-UP is
+// emitted by start-stack.mjs's DETACHED background task that only reaches
+// jw-bg-start-settled AFTER the TCP probe loop wins. AGENT-READY and the
+// warmup pair come off the app's own api/health path and depend on none of
+// that, so a settle keyed on warmup alone can return while jw is still probing
+// — killing the tree there truncates the pair and the gate reads jw-ready as a
+// HANG that never happened.
+//
+// Measured on the first Windows run that ever reached round 2 (run 48502664299,
+// 2026-12-10): round 2 logged AGENT-READY 08:52:42.758, warmup-done
+// 08:52:42.774 (settle returned), gateway-first-tcp 08:52:43.815 — jw finished
+// 1.04s AFTER the warmup settle had already returned, so IS-UP never reached the
+// judged log. Round 1 escaped only because its first chat takes tens of seconds,
+// which incidentally covers the probe loop; round 2 is a pure launch smoke with
+// no such tail. The mac twin has NO jw settle at all (settle_warmup is its only
+// rail), which is why this pin is win-only — the mac smoke is not in scope of
+// this fix and must not be edited to satisfy a win-side assertion.
+test("win smoke: Settle-Jw waits for the jw IS-UP pair in BOTH rounds before killing (F72)", () => {
+  const ps1 = readFileSync(join(here, "scripts", "perf-smoke-win.ps1"), "utf8");
+
+  // one shared helper, never a per-round inlined copy that can drift
+  assert.ok(/function Settle-Jw/.test(ps1), "win: Settle-Jw is a single shared helper");
+  const calls = [...ps1.matchAll(/Settle-Jw\s+"([^"]+)"\s+"([^"]+)"/g)].map((m) => ({
+    label: m[1],
+    kind: m[2],
+  }));
+  assert.equal(calls.length, 2, `win: Settle-Jw runs in exactly two rounds (found: ${calls.map((c) => c.label).join(", ")})`);
+  // the session kind must match the round, or the window is the wrong budget:
+  // round 1 judges the FIRST session, round 2 the WARM one.
+  assert.deepEqual(
+    calls.map((c) => [c.label.replace(/^round\s*/, ""), c.kind]).sort(),
+    [["1", "first"], ["2", "warm"]],
+    "win: round 1 settles on the first session's jw-ready budget, round 2 on the warm one",
+  );
+
+  // The pair it waits for is the one the gate judges by. IS-UP only exists once
+  // the probe loop won, so it is the ONLY signal that can close the pair.
+  //
+  // Everything below is asserted against the Settle-Jw BODY, not the whole
+  // .ps1: Settle-Warmup shares the HasExited guard and the 20s floor, so a
+  // file-wide match would pass on the warmup helper and silently stop pinning
+  // anything about jw.
+  const fnIdx = ps1.indexOf("function Settle-Jw");
+  const fnEnd = ps1.indexOf("\n  }", fnIdx);
+  const body = ps1.slice(fnIdx, fnEnd);
+  assert.ok(fnIdx > 0 && fnEnd > fnIdx, "win: Settle-Jw's body can be isolated");
+  assert.ok(
+    /\\\[SD-PERF\\\] jw IS-UP/.test(body),
+    "win: Settle-Jw waits for IS-UP — the event that closes the pair parse-perf-timeline reads jw-ready from",
+  );
+  assert.ok(
+    /\\\[SD-PERF\\\] jw spawn-jw-app/.test(body),
+    "win: Settle-Jw checks spawn-jw-app too — a round that never spawned jw has nothing to wait for and must return at once",
+  );
+  // A round that never spawned jw must NOT burn the whole window: otherwise
+  // every SD_SMOKE_NO_CHAT / no-jw run pays the full hang budget for nothing.
+  assert.ok(
+    /-notmatch\s+"\\\[SD-PERF\\\] jw spawn-jw-app"\)\s*\{\s*return \$true/.test(body),
+    "win: no spawn-jw-app in the delta returns immediately — the window is for a pair in flight, not a pair that never started",
+  );
+  // An exited app must return FALSE, not true: returning true there would
+  // mask a genuine jw crash as a healthy settle.
+  assert.ok(
+    /AppProc\.HasExited\)\s*\{\s*return \$false/.test(body),
+    "win: a dead app returns false — a real jw failure stays the gate's verdict instead of being waited out",
+  );
+
+  // the window is jw-ready's OWN hang budget, read through the reader (F71b),
+  // not a literal: a genuine jw hang must still be reported as a HANG by the
+  // gate rather than something the harness silently waits out.
+  const reader = readFileSync(join(here, "scripts", "read-perf-budget.cjs"), "utf8");
+  assert.ok(
+    /mode === "jw-ready"/.test(reader) && /\["jw-ready"\]/.test(reader),
+    "win: the reader grows a jw-ready mode that reads sessions.<kind>.jw-ready.hangMs",
+  );
+  // ... and it must take the path from argv[2], because jw-ready alone is
+  // (mode, kind, path). Resolving by "last argument" is the same class of
+  // silent misread F71b moved this file out of inline `node -e` to avoid.
+  assert.ok(
+    /argv\[2\]/.test(reader),
+    "win: jw-ready resolves the budget path at argv[2] — the session kind sits between mode and path",
+  );
+  // a broken read falls to a floor LOUDLY, mirroring Settle-Warmup (F55/F61):
+  // the floor exists for a broken NUMBER, not for a broken READ. The WARN
+  // string is unique to jw, but the floor line is not — Settle-Warmup has the
+  // same shape with $warmupBudget, so scope it to the body.
+  //
+  // F7: pin the COMPARISON, not just the message. [int]::TryParse writes 0 to
+  // the out parameter when parsing fails (measured on PS 5.1), so the original
+  // `-lt 0` guard could never be true — the WARN line was unreachable and this
+  // message-text assertion passed on a line that could never execute, which is
+  // the exact failure mode this test's own comment says it guards against. Every
+  // value the reader can legitimately return is > 0, so `-le 0` is the guard
+  // that actually fires. Asserting the operator is what makes removing it red.
+  assert.ok(
+    /if \(\$jwBudget -le 0\)/.test(body),
+    "win: a failed read is detected by `-le 0` — `-lt 0` can never fire, because a failed TryParse leaves 0 (F7)",
+  );
+  assert.ok(
+    !/if \(\$jwBudget -lt 0\)/.test(body),
+    "win: the unreachable `-lt 0` guard is gone (F7)",
+  );
+  assert.ok(
+    body.includes("WARN: cannot read the jw-ready budget"),
+    "win: an unreadable jw-ready budget falls to the 20s floor with a WARN (F55/F61 contract)",
+  );
+  assert.ok(
+    /if \(\$jwBudget -lt 20000\) \{ \$jwBudget = 20000 \}/.test(body),
+    "win: the 20s floor applies to a sub-floor number too, not only to a failed read",
+  );
+  // Settle-Warmup carries the identical idiom and had the same dead branch.
+  const warmIdx = ps1.indexOf("function Settle-Warmup");
+  const warmEnd = ps1.indexOf("\n  }", warmIdx);
+  const warmBody = ps1.slice(warmIdx, warmEnd);
+  assert.ok(
+    /if \(\$warmupBudget -le 0\)/.test(warmBody),
+    "win: Settle-Warmup's copy of the same guard is fixed too — a dead branch there is the same silent 20s (F7)",
+  );
+  assert.ok(
+    !/if \(\$warmupBudget -lt 0\)/.test(warmBody),
+    "win: Settle-Warmup's unreachable `-lt 0` guard is gone (F7)",
+  );
+
+  // ORDER: the jw settle must run BEFORE the kill, in both rounds. Waiting
+  // after the kill would be pointless — the tree is already gone and the
+  // delta can no longer grow.
+  for (const [label, callRe] of [
+    ["round 1", /Settle-Jw\s+"round 1"/],
+    ["round 2", /Settle-Jw\s+"round 2"/],
+  ]) {
+    const callIdx = ps1.search(callRe);
+    const tail = ps1.slice(callIdx);
+    const killIdx = tail.search(/Kill-AppTree \$script:AppProc/);
+    assert.ok(callIdx > 0 && killIdx > 0, `win: ${label} jw settle and the kill both exist`);
+    assert.ok(killIdx > 0, `win: ${label} jw settle runs before the kill`);
+  }
+  // and round 2's jw settle must come AFTER its warmup settle: warmup-done is
+  // the cheaper signal and usually already satisfied, so ordering them this way
+  // returns at once on the common path.
+  const r2WarmIdx = ps1.search(/Settle-Warmup\s+"round 2/);
+  const r2JwIdx = ps1.search(/Settle-Jw\s+"round 2"/);
+  assert.ok(r2WarmIdx > 0 && r2JwIdx > r2WarmIdx, "win: round 2 settles warmup first, then jw");
+});
+
 // --- F71b: read-perf-budget.cjs is the executable replacement for the
 // inline `node -e` the PS 5.1 argument parser used to mangle. The static
 // pins above prove its SOURCE carries the right segment list and takes the
@@ -1653,6 +1998,34 @@ test("read-perf-budget.cjs: the modes the smoke asks for return the budget's own
     "first-chat-bound reads the window budget, absent -> 0",
   );
 
+  // jw-ready (F72) reads the named session kind's own hang budget. It is the
+  // settle window the smoke waits on before killing the tree, so it must be
+  // the SAME number the gate would judge a genuine hang by.
+  for (const kind of ["first", "warm"]) {
+    const jw = run("jw-ready", kind, budgetPath);
+    assert.equal(jw.status, 0, `jw-ready ${kind} exits 0 (stderr: ${jw.stderr.trim()})`);
+    assert.equal(
+      jw.stdout.trim(),
+      String((((budget.sessions[kind] || {})["jw-ready"] || {}).hangMs) || 0),
+      `jw-ready ${kind} is that session kind's own jw-ready hangMs`,
+    );
+    assert.notEqual(jw.stdout.trim(), "0", `jw-ready ${kind} is a real window on the shipped budget, not a silent 0`);
+  }
+
+  // jw-ready's argv shape is (mode, kind, path): a session kind that is not
+  // first|warm must be LOUD, never a silent 0 that would collapse the settle
+  // window and let the harness kill the tree mid-pair (the F72 race itself).
+  const badKind = run("jw-ready", "lukewarm", budgetPath);
+  assert.equal(badKind.status, 2, "an unknown session kind exits 2 — a silent 0 would collapse the settle window");
+  assert.match(badKind.stderr, /unknown session kind/, "the unknown-session-kind failure names the problem");
+
+  // ... and a missing session kind must not fall through to reading argv[1]
+  // as the budget path, which would be a different error for a different
+  // reason. Missing kind is a usage error with the usage line.
+  const noKind = run("jw-ready", budgetPath);
+  assert.equal(noKind.status, 2, "jw-ready without a session kind exits 2");
+  assert.match(noKind.stderr, /usage:/, "the missing-session-kind failure shows how to call it");
+
   // a mode typo must be LOUD: exit 2, not a silent 0 that would zero the
   // bound and let a stalled stream pass.
   const bogus = run("no-such-mode", budgetPath);
@@ -1697,14 +2070,14 @@ test("smoke copy: the throwaway .app is de-quarantined at copy time (F58)", () =
 
 // --- the Windows uninstall checker grew the mac checker's -PathsFrom flow
 // (the chain now sweeps the SMOKE's throwaway paths by reference, not the
-// install gate's tree): {appCopy, dataDir} from smoke-paths.json, the
+// install gate's tree): {appCopy, dataDir} from the scan-targets file, the
 // wizard-state footprint re-proven, and the BOM-less JSON the node
 // consumers require. Static pins — the .ps1 cannot run on macOS. -----
 test("win uninstall checker: -PathsFrom sweeps the smoke's throwaway pair; the classic -InstallDir flow survives", () => {
-  const ps1 = readFileSync(join(here, "scripts", "perf-uninstall-check-win.ps1"), "utf8");
-  const mac = readFileSync(join(here, "scripts", "perf-uninstall-check-mac.sh"), "utf8");
+  const ps1 = readFileSync(join(here, "scripts", "perf-6-uninstall-residue-win.ps1"), "utf8");
+  const mac = readFileSync(join(here, "scripts", "perf-6-uninstall-residue-mac.sh"), "utf8");
   // the D7 hand-off: {appCopy, dataDir} — the exact keys the mac checker reads
-  assert.ok(/PathsFrom/.test(ps1), "-PathsFrom accepts the smoke-paths.json hand-off");
+  assert.ok(/PathsFrom/.test(ps1), "-PathsFrom accepts the scan-targets hand-off");
   assert.ok(/appCopy/.test(ps1) && /dataDir/.test(ps1), "the checker reads the same {appCopy, dataDir} pair as the mac twin");
   assert.ok(mac.includes("--paths-from") && mac.includes("appCopy"), "mac parity: the same hand-off keys flow through both checkers");
   // the three residue classes: processes, ports, data footprint — with the
@@ -1717,7 +2090,7 @@ test("win uninstall checker: -PathsFrom sweeps the smoke's throwaway pair; the c
   assert.ok(/SD_INSTALL_DIR_RESIDUE/.test(ps1), "the classic flow keeps the env-var hand-off (F16)");
   assert.ok(/myTree/.test(ps1), "the self-tree exclusion keeps the checker out of its own sweep (F16)");
   // BOM-less D3 output: the node consumers (two-strike, report) bare-JSON.parse
-  assert.ok(/UTF8Encoding\(\$false\)/.test(ps1), "uninstall.json is written BOM-less (PS 5.1 utf8 writes a BOM)");
+  assert.ok(/UTF8Encoding\(\$false\)/.test(ps1), "the residue JSON is written BOM-less (PS 5.1 utf8 writes a BOM)");
 });
 
 // --- the static guard itself is now a shipped tool (ps1-static-guard.mjs):
@@ -1731,8 +2104,8 @@ test("ps1 static guard: clean on every win script, and fires on each hazard clas
   const winScripts = [
     "perf-smoke-win.ps1",
     "perf-local-metrics-win.ps1",
-    "perf-uninstall-check-win.ps1",
-    "perf-install-gate-win.ps1",
+    "perf-6-uninstall-residue-win.ps1",
+    "perf-2-install-duration-win.ps1",
   ];
   // clean pass on the real scripts
   for (const s of winScripts) {
@@ -2654,5 +3027,396 @@ test("⑤'s curve draws no point for a run with no window row (never a segment a
     assert.ok(/>12\.0s?</.test(curve), "the real window point is still drawn");
   } finally {
     rmSync(parent, { recursive: true, force: true });
+  }
+});
+
+// --- platform-suffixed file names -------------------------------------------------
+// A gate's file may be named after the metric it carries instead of after the
+// gate that produced it. A missing file reads as "not run" — never as an error
+// — so a name that fails to load is indistinguishable from a gate that never
+// ran. Each case below therefore pins rendered content, not just the exit code.
+
+const LINUX_SIZE = {
+  machine: "linux-x64", generatedAt: "t", kind: "size", installer: { mb: 512.4 },
+  platform: "linux", rows: [{ component: "installer", durationMs: 512.4, verdict: "ok", budget: 900, sessionKind: "size" }],
+  summary: { hang: 0, regression: 0, ok: 1 }, exitCode: 0,
+};
+const LINUX_INSTALL = {
+  machine: "linux-x64", generatedAt: "t", kind: "install", installer: "/x/ScienceDiscovery-linux-x86_64",
+  rows: [{ component: "install-extract", durationMs: 14320, verdict: "ok", budget: 180000, sessionKind: "install" }],
+  exitCode: 0,
+};
+const LINUX_UNINSTALL = {
+  machine: "linux-x64", generatedAt: "t", kind: "uninstall", app: "/tmp/extract",
+  rows: [
+    { component: "processes", durationMs: null, verdict: "ok", sessionKind: "uninstall", note: "" },
+    { component: "ports", durationMs: null, verdict: "ok", sessionKind: "uninstall", note: "extract-only path; serve not started by this gate" },
+    { component: "data-footprint", durationMs: null, verdict: "ok", sessionKind: "uninstall", note: "" },
+  ],
+  exitCode: 0,
+};
+
+test("platform-suffixed docs render their measured cards, not 未运行", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(LINUX_SIZE));
+    writeFileSync(join(dir, "perf-2-install-duration-linux.json"), JSON.stringify(LINUX_INSTALL));
+    writeFileSync(join(dir, "perf-6-uninstall-residue-linux.json"), JSON.stringify(LINUX_UNINSTALL));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    // The measured numbers must reach the page; a name that failed to load
+    // would leave these cards empty while still exiting 0.
+    // Durations >= 1000ms render as seconds (fmtMs), so pin the rendered form.
+    assert.ok(html.includes("512.4"), "the size measurement must be rendered");
+    assert.ok(html.includes("14.3s"), "the install measurement must be rendered");
+    assert.ok(html.includes("linux-x64"), "the machine tag must be rendered");
+    assert.ok(html.includes("install-extract"), "Linux's own component name must survive");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a mixed dir renders each metric once — the suffixed name wins", () => {
+  const dir = tmp();
+  try {
+    // A leftover legacy file beside the new one must not be rendered as a
+    // second copy of the same metric.
+    writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(LINUX_SIZE));
+    const legacy = { ...LINUX_SIZE, installer: { mb: 999.9 }, rows: [{ ...LINUX_SIZE.rows[0], durationMs: 999.9 }] };
+    writeFileSync(join(dir, "size.json"), JSON.stringify(legacy));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.ok(html.includes("512.4"), "the suffixed doc must be the one rendered");
+    assert.ok(!html.includes("999.9"), "the legacy doc must not be rendered alongside it");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the residue scan-targets file feeds the smoke hand-off line", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "perf-6-uninstall-residue-linux.json"), JSON.stringify(LINUX_UNINSTALL));
+    writeFileSync(
+      join(dir, "perf-6-residue-scan-targets-linux.json"),
+      JSON.stringify({
+        machine: "linux-x64", generatedAt: "t", kind: "residue-scan-targets",
+        app: "/tmp/sd-linux-perf-abc/extract", appCopy: "/tmp/sd-linux-perf-abc/extract",
+        dataDir: "/tmp/sd-linux-perf-abc/payload-cache", rows: [], exitCode: 0,
+      }),
+    );
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    // The scope a clean residue verdict covers must be visible on the page.
+    assert.ok(html.includes("payload-cache"), "the scanned data dir must be shown");
+    assert.ok(html.includes("sd-linux-perf-abc"), "the scanned extract dir must be shown");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a legacy-only dir renders exactly as before — desktop platforms unchanged", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "size.json"), JSON.stringify(SIZE_OK));
+    writeFileSync(join(dir, "install.json"), JSON.stringify(INSTALL_OK));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.ok(html.includes("554.2"), "the legacy size doc must still render");
+    assert.ok(html.includes("52.0s"), "the legacy install doc must still render");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("no doc under either name renders 未测完, never a green headline", () => {
+  const dir = tmp();
+  try {
+    // The regression guard for the silent-degradation hazard: an empty dir must
+    // still read as unmeasured rather than passing.
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.ok(html.includes("未测完"), "an empty dir must name the unmeasured groups");
+    assert.ok(!html.includes("六指标全部通过"), "an empty dir must never claim a pass");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- the big metric's provenance (the ⑤ accounting block) ---------------------------
+// The window is a wall-clock span, NOT a sum of the column beneath it. A report
+// that shows the nine rows without saying so invites the reader to add them up,
+// and on a real run that sum is off by ~105%. These pin the three things that
+// make the claim checkable: the span's two endpoints, the partition that DOES
+// add up, and the nested segments that must never be added.
+
+test("⑤ explains the big metric is a span, not a sum of the rows", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    // The two endpoints are named, so the number can be read back to the log.
+    assert.ok(html.includes("run-enqueue-enter"), "the window's start event is named");
+    assert.ok(html.includes("first-chat-run-end-mark"), "the window's end event is named");
+    assert.match(html, /墙钟跨度/, "it is described as a wall-clock span");
+    // Strip tags first: the sentence wraps 不是 in a <b>, so the raw HTML has
+    // tags between the words and a bare regex over it never matches.
+    assert.match(stripTags(html), /不是\s*下面各行相加/, "and explicitly NOT a sum of the rows below");
+    // The partition is what adds up: segments + named gaps, residual 0.
+    assert.match(html, /不相交分区/, "the disjoint partition is what reconciles");
+    assert.ok(stripTags(html).includes("idle:enqueue->schedule"), "the named gaps appear, not just segments");
+    assert.match(html, /余量 0ms/, "the residual stays visible");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("⑤ names which segments are nested and must not be added", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    // The fixture nests skills-list inside agent-build; the report must say
+    // which outer segment contains it rather than leaving the row unexplained.
+    assert.ok(html.includes("⊂ agent-build"), "the containing segment is named");
+    assert.match(html, /不参与求和/, "and the nested row is marked as never added");
+    // The overage is computed from THIS run's rows, so the caveat is concrete.
+    assert.match(html, /多算/, "the double-count is quantified, not just warned about");
+    // 100 + 1500 + 3000 + 12000 = 16600 against a 12000 window: 4600 over,
+    // which is 38.3%. Both numbers are computed from THIS fixture's rows, so
+    // a rendering change that quietly alters the arithmetic turns these red.
+    assert.ok(html.includes("16.6s"), "the naive column sum is shown");
+    assert.ok(html.includes("38.3%"), "and the overage percentage follows from it");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("an incomplete ledger renders no accounting block at all", () => {
+  // The existing contract: an incomplete sum is never published as a total.
+  // The new block must not weaken it — no partition table, no naive sum, no
+  // percentage, since none of them can be backed when the window is missing.
+  const dir = tmp();
+  try {
+    const broken = JSON.parse(JSON.stringify(SESSIONS_E2E));
+    broken.sessions[0].firstChat = {
+      windowMs: null, sumMs: null, residualMs: null, complete: false,
+      missing: ["window: first-chat-run-end-mark not in log"], parts: [], nested: [],
+    };
+    // A ledger is incomplete because the chat never terminated, so the window
+    // row is a hang naming the absent event — not a measured 12.0s. Without
+    // this the fixture claims a window it has no ledger for.
+    broken.sessions[0].rows = broken.sessions[0].rows.map((r) =>
+      r.component === "first-chat-e2e"
+        ? { ...r, durationMs: null, verdict: "hang", missing: "to event first-chat-run-end-mark (api) not in log" }
+        : r);
+    broken.sessions[0].summary = { hang: 1, regression: 0, ok: 3, blocked: 0, skipped: 0 };
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(broken));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.ok(!html.includes("不相交分区"), "no partition claim without a window");
+    assert.ok(!html.includes("多算"), "no double-count arithmetic without a window");
+    assert.ok(!/各部分之和/.test(html), "no equality is printed when the ledger is incomplete");
+    assert.ok(html.includes("first-chat-run-end-mark"), "the missing event is named instead");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the glossary explains every component the report can show", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(SESSIONS_E2E));
+    writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(SIZE_OK));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    assert.ok(html.includes("指标释义"), "the glossary section renders");
+    // A component name in a card must have a definition beside it — a row
+    // whose meaning is only guessable from its identifier is not explained.
+    for (const name of ["run-enqueue", "agent-build", "first-byte", "first-chat-e2e", "installer"]) {
+      assert.ok(
+        html.includes(`<code>${name}</code>`),
+        `${name} must appear in the glossary, not only in a card`,
+      );
+    }
+    assert.match(html, /两个埋点事件之间的墙钟差/, "the glossary states what a row IS");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("every component row carries its own gloss, so the answer is where the number is", () => {
+  const dir = tmp();
+  try {
+    // SESSIONS_E2E carries skills-list ONLY inside the ledger's `nested`
+    // list, never as a row — so the ⑤ table has no skills-list row to gloss
+    // and an assertion about it fails for want of a row, not for want of a
+    // gloss. This test needs the row itself, so it builds its own fixture
+    // rather than widening the shared one (every other case depends on
+    // SESSIONS_E2E's exact row set, incl. the column-sum arithmetic).
+    const withNestedRow = JSON.parse(JSON.stringify(SESSIONS_E2E));
+    withNestedRow.sessions[0].rows.splice(2, 0, {
+      component: "skills-list", durationMs: 500, verdict: "ok", budget: 30000, sessionKind: "first",
+    });
+    withNestedRow.sessions[0].summary.ok += 1;
+    writeFileSync(join(dir, "sessions.json"), JSON.stringify(withNestedRow));
+    writeFileSync(join(dir, "perf-1-installer-size-linux.json"), JSON.stringify(SIZE_OK));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+
+    // The first pass put the glossary in a collapsed card at the bottom of the
+    // page. A reader looking at "agent-build 2.6s" never finds it there, and a
+    // gloss that must be hunted for is not an explanation. Each row now carries
+    // its own, and the fold is open.
+    const rows = html.match(/<td>[a-z0-9:>-]+<div class="row-gloss">/gi) || [];
+    assert.ok(rows.length > 0, "rows render an inline gloss, not only the bottom table");
+    assert.match(html, /<details class="card wide gloss" open>/, "the glossary fold is open by default");
+
+    // The gloss under a row must be that row's own meaning, not a shared
+    // blurb. The text asserted here is COMPONENT_GLOSS's — the per-component
+    // table rowHtml reads. FIRST_CHAT_PARTITION_GLOSS carries a NEARLY
+    // IDENTICAL wording for the same key ("构建 agent（内含两个 skills 段）"),
+    // and this assertion first pinned THAT one, so it failed against a
+    // renderer that was already correct. Two tables, one key, similar prose:
+    // a reader of this test has to know which table the row gloss comes from.
+    assert.match(
+      html,
+      /<td>agent-build<div class="row-gloss">构建 agent → 构建完成（内含 skills-list 与 skills-import）<\/div>/,
+      "agent-build's row explains agent-build",
+    );
+    assert.match(
+      html,
+      /<td>skills-list<div class="row-gloss">[^<]*嵌套在 agent-build 内[^<]*<\/div>/,
+      "skills-list's row says it is nested, so nobody adds it to the total",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// W13: the gloss table was written from this PR's Linux single-file binary
+// alone, but this renderer is SHARED — perf-local-metrics.sh (mac) and
+// perf-local-metrics-win.ps1 (win) call the same script. Two wrong shapes
+// reached the other two platforms, and no gate could catch either: the gates
+// judge numbers, the renderer writes prose.
+//
+//   1. six components had NO gloss at all. perf-size-gate.mjs weighs mac/win
+//      installers by payload (backend / envs-template / python / micromamba),
+//      mac times the install with `ditto` (install-dit) and win with a silent
+//      NSIS run (install-nsis). On a real mac report the ① card showed a
+//      glossed `installer` row right above four bare ones, and the whole ②
+//      card held a single unglossed row.
+//   2. four glosses stated Linux implementation details as universal
+//      definitions. `ports` claimed "always ok", while mac sweeps lsof and
+//      CAN judge hang (perf-uninstall-check-mac.sh:150) — a report that
+//      printed "always ok" beside a 超时/超标 badge.
+//
+// The fixtures below are the real mac/win row shapes, ports deliberately
+// judged `hang` so the contradiction is reachable.
+const MAC_SIZE_ROWS = {
+  machine: "ci-test", generatedAt: "t", kind: "size", platform: "darwin",
+  installer: { mb: 505.1 },
+  rows: [
+    { component: "installer", durationMs: 505.1, verdict: "ok", budget: 830, sessionKind: "size" },
+    { component: "backend", durationMs: 560.6, verdict: "ok", budget: 1430, sessionKind: "size" },
+    { component: "envs-template", durationMs: 263.7, verdict: "ok", budget: 530, sessionKind: "size" },
+    { component: "python", durationMs: 78.8, verdict: "ok", budget: 95, sessionKind: "size" },
+    { component: "micromamba", durationMs: 13.8, verdict: "ok", budget: 22, sessionKind: "size" },
+  ],
+  summary: { hang: 0, regression: 0, ok: 5 }, exitCode: 0,
+};
+
+test("W13: a mac/win-shaped report glosses the six components that had none", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "size.json"), JSON.stringify(MAC_SIZE_ROWS));
+    writeFileSync(join(dir, "install.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "install", installer: "/x.dmg",
+      rows: [{ component: "install-dit", durationMs: 52000, verdict: "ok", budget: 180000, sessionKind: "install" }],
+      exitCode: 0,
+    }));
+    writeFileSync(join(dir, "uninstall.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "uninstall", app: "/gone.app", exitCode: 1,
+      rows: [
+        { component: "processes", durationMs: null, verdict: "ok", sessionKind: "uninstall" },
+        { component: "ports", durationMs: null, verdict: "hang", sessionKind: "uninstall", note: "listener still owned" },
+        { component: "data-footprint", durationMs: null, verdict: "ok", sessionKind: "uninstall" },
+      ],
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+
+    // Every component that has a row must carry a gloss under its own name.
+    // A bare row is the exact shape W13 left behind: a number whose meaning
+    // is only guessable from its identifier.
+    for (const name of ["backend", "envs-template", "python", "micromamba", "install-dit"]) {
+      assert.match(
+        html,
+        new RegExp(`<td>${name}<div class="row-gloss">[^<]+</div></td>`),
+        `${name} has a row, so it must carry its own gloss`,
+      );
+    }
+    // install-nsis is win-only, so no mac fixture has that row — but the
+    // glossary table at the bottom must still define it, or a win report
+    // falls back to a bare row.
+    assert.ok(html.includes("<code>install-nsis</code>"), "the glossary defines the win-only component");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W13: no gloss states an implementation detail that another platform contradicts", () => {
+  const dir = tmp();
+  try {
+    writeFileSync(join(dir, "size.json"), JSON.stringify(MAC_SIZE_ROWS));
+    writeFileSync(join(dir, "uninstall.json"), JSON.stringify({
+      machine: "ci-test", generatedAt: "t", kind: "uninstall", app: "/gone.app", exitCode: 1,
+      rows: [
+        { component: "processes", durationMs: null, verdict: "hang", sessionKind: "uninstall", note: "leftover=2" },
+        { component: "ports", durationMs: null, verdict: "hang", sessionKind: "uninstall", note: "listener still owned" },
+        { component: "data-footprint", durationMs: null, verdict: "hang", sessionKind: "uninstall", note: "3 entries remain" },
+      ],
+    }));
+    const res = runReport(dir);
+    assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+    const html = readFileSync(join(dir, "perf_report.html"), "utf8");
+    const glosses = [...html.matchAll(/<div class="row-gloss">([^<]*)<\/div>/g)].map((m) => m[1]);
+    assert.ok(glosses.length > 0, "the fixture renders glossed rows");
+
+    // Each of these was true of Linux and false elsewhere, so each became a
+    // false statement on mac/win. None may come back in a gloss.
+    for (const phrase of ["恒为 ok", "argv", "目录是否仍然存在", "单文件二进制"]) {
+      for (const gloss of glosses) {
+        assert.ok(!gloss.includes(phrase), `a gloss must not claim "${phrase}": ${gloss}`);
+      }
+    }
+
+    // The rows judged `hang` here are the contradiction's other half: the
+    // badge says 超时/超标. If a gloss ever again promises this row is always
+    // fine, these two would sit in one line.
+    assert.match(html, /<td>ports<div class="row-gloss">[^<]*监听端口占用/, "ports glosses what it counts");
+    assert.ok(!glosses.some((g) => g.includes("恒为 ok")), "no gloss promises a row is always ok");
+
+    // Losing the Linux-specific wording must not lose the Linux fact: that
+    // fact lives in the row's own `note`, written by the producing gate
+    // (perf-linux-binary-metrics.mjs). This fixture has no such note, so it
+    // must simply not claim one.
+    const linuxNote = "extract-only path; serve not started by this gate";
+    assert.ok(!html.includes(linuxNote), "the Linux note is the gate's to write, not the renderer's");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

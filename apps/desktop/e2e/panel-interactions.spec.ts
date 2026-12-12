@@ -38,12 +38,14 @@
  */
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
+import { RIGHT_PANEL_STORAGE_KEY } from "../src/state/storage.js";
 import {
   CREATED_AT,
   TOKEN,
   TOKEN_STORAGE_KEY,
   installMockApi,
   makeSession,
+  makeSessionWithTranscript,
   type JsonRecord,
   type Mock,
   type MockOptions,
@@ -51,9 +53,10 @@ import {
 
 const SESSION = "session-1";
 const OTHER_SESSION = "session-2";
-/** The title `makeSession()` gives the open Session; the artifact records below
+/** The title `makeSessionWithTranscript()` gives the open Session; the artifact records below
  *  are headed by it unless a case says otherwise. */
 const SESSION_TITLE = "晶体结构分析";
+
 
 /** One artifact and one of its versions, in the shape the API answers with. */
 function output(
@@ -145,8 +148,8 @@ test.describe("产物列表", () => {
         })],
       },
       sessions: [
-        makeSession(),
-        makeSession({ id: OTHER_SESSION, title: "轨道分析" }),
+        makeSessionWithTranscript(),
+        makeSessionWithTranscript({ id: OTHER_SESSION, title: "轨道分析" }),
       ],
     });
     const panel = await openArtifacts(page);
@@ -175,7 +178,7 @@ test.describe("产物列表", () => {
         output("artifact-1", 1, { name: "plot.png", path: "figures/plot.png", title: "晶格图" }),
         output("artifact-2", 1, { name: "data.csv", path: "tables/data.csv", title: "数据表" }),
       ],
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     const panel = await openArtifacts(page);
     const search = panel.getByLabel("搜索产物");
@@ -204,7 +207,7 @@ test.describe("产物列表", () => {
         { modifiedAt: "2026-10-01T09:30:00.000Z", path: "data/a.csv", size: 16 },
         { modifiedAt: "2026-10-01T09:30:00.000Z", path: "notes.md", size: 32 },
       ],
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     const panel = await openPanel(page);
     // The panel opens on 产物; the file tree is a click away.
@@ -233,7 +236,7 @@ test.describe("版本", () => {
         output("artifact-1", 2, { title: "综述", path: "reports/summary.md" }),
         output("artifact-1", 3, { title: "综述", path: "reports/summary.md" }),
       ],
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     const panel = await openArtifacts(page);
 
@@ -292,7 +295,7 @@ test.describe("版本", () => {
           }),
         ],
       },
-      sessions: [makeSession(), makeSession({ id: OTHER_SESSION, title: "轨道分析" })],
+      sessions: [makeSessionWithTranscript(), makeSessionWithTranscript({ id: OTHER_SESSION, title: "轨道分析" })],
     });
     const panel = await openArtifacts(page);
 
@@ -315,7 +318,7 @@ test.describe("版本", () => {
         output("artifact-1", 1, { title: "综述" }),
         output("artifact-1", 2, { title: "综述" }),
       ],
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     const panel = await openArtifacts(page);
     await panel.getByRole("button", { name: "综述" }).click();
@@ -341,7 +344,7 @@ test.describe("读取失败", () => {
         method: "GET",
         path: /artifact-versions\/artifact-1-v1\/content/u,
       },
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     };
     const mock = await installMockApi(page, options);
     const panel = await openArtifacts(page);
@@ -421,7 +424,7 @@ test.describe("子代理的运行记录", () => {
           run,
         }],
       },
-      sessions: [makeSession({
+      sessions: [makeSessionWithTranscript({
         messages: [
           { content: "分析晶体结构", createdAt: CREATED_AT, id: "message-user", role: "user" },
           { content: "存下来的回答。", createdAt: CREATED_AT, id: "message-assistant", role: "assistant" },
@@ -735,10 +738,14 @@ test.describe("子代理的运行记录", () => {
 test.describe("列表分隔条", () => {
   test("the divider is a separator the arrow keys resize, and the way back when the document closes", async ({ page }) => {
     await installMockApi(page, {
+      artifactContents: { "artifact-1-v1": "综述的内容" },
       artifacts: [output("artifact-1", 1, { title: "综述" })],
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     const panel = await openArtifacts(page);
+    // A divider needs two columns: open a document before reaching for it.
+    await panel.getByRole("button", { name: "综述" }).click();
+    await expect(panel.locator(".doc-body")).toBeVisible();
 
     const divider = panel.getByRole("separator", { name: "调整列表宽度" });
     const value = async () => Number(await divider.getAttribute("aria-valuenow"));
@@ -768,13 +775,58 @@ test.describe("列表分隔条", () => {
       /^[1-9]\d*$/u,
     );
   });
+
+  test("with nothing open the list has the panel, and the reading width comes back with a document", async ({ page }) => {
+    await installMockApi(page, {
+      artifactContents: { "artifact-1-v1": "综述的内容" },
+      artifacts: [output("artifact-1", 1, { title: "综述" })],
+      sessions: [makeSession()],
+    });
+    // The issue's own state is a panel the reader opened once and the app
+    // remembered: open it from the stored flag, so the journey does not race
+    // the bar control being replaced while boot settles.
+    await page.addInitScript(
+      ([key, value]) => localStorage.setItem(key, value),
+      [RIGHT_PANEL_STORAGE_KEY, "1"] as const,
+    );
+    await page.goto("/");
+    const panel = page.locator(".workspace-panel");
+    await expect(panel).toBeVisible();
+
+    // #1866: no document open is one list column — no half-panel placeholder,
+    // no divider against a column that is not there, no draggable edge for a
+    // width the content decides.
+    await expect(panel).toHaveClass(/is-compact/u);
+    const compact = (await panel.boundingBox())!.width;
+    expect(compact).toBeLessThanOrEqual(300);
+    await expect(panel.locator(".panel-doc")).toHaveCount(0);
+    await expect(panel.getByRole("separator", { name: "调整列表宽度" })).toHaveCount(0);
+    await expect(panel.getByRole("separator", { name: "调整面板宽度" })).toHaveCount(0);
+
+    // Opening a row brings back the remembered reading width and the two
+    // columns; the list did not spend that width while nothing was open.
+    await panel.getByRole("button", { name: "综述" }).click();
+    await expect(panel).not.toHaveClass(/is-compact/u);
+    await expect(panel.locator(".panel-doc")).toBeVisible();
+    const reading = (await panel.boundingBox())!.width;
+    expect(reading).toBeGreaterThan(compact + 100);
+    await expect(panel.locator(".doc-body")).toContainText("综述的内容");
+
+    // The group without the document goes compact again; the other group's
+    // open document and its width are still there on the way back.
+    await panel.getByRole("tab", { name: "工作区" }).click();
+    await expect(panel).toHaveClass(/is-compact/u);
+    await panel.getByRole("tab", { name: "产物" }).click();
+    await expect(panel).not.toHaveClass(/is-compact/u);
+    await expect(panel.locator(".doc-body")).toContainText("综述的内容");
+  });
 });
 
 test.describe("三栏的窄端", () => {
   // #1634 F4/F6/F7: the three-column row needs the middle one to hold the
   // widest composer footer this build draws (English's 273px, plus the 12px the
   // job measured it over, so a 348 column). The window needed for that now
-  // depends on the task column's width, which the user can drag: 1200 at the
+  // depends on the task column's width, which the user can drag: 1208 at the
   // default 296. Below the width the current column needs, `App` closes the
   // panel; below 1101 it cannot be on screen at all, so its control is not
   // offered.
@@ -795,16 +847,16 @@ test.describe("三栏的窄端", () => {
         [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
       );
       await page.setViewportSize({ width: 1440, height: 800 });
-      await installMockApi(page, { sessions: [makeSession()] });
+      await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
       await page.goto("/");
       await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
       await page.getByRole("button", { name: toggle }).click();
       await expect(page.locator(".workspace-panel")).toBeVisible();
 
-      await page.setViewportSize({ width: 1199, height: 800 });
+      await page.setViewportSize({ width: 1207, height: 800 });
       await expect(page.locator(".workspace-panel")).toBeVisible();
       await expect(page.locator(".sidebar")).toBeVisible();
-      // 1199 - 76 - 480 - 348 = 295: the column gives back exactly one pixel.
+      // 1207 - 84 - 480 - 348 = 295: the column gives back exactly one pixel.
       const column = await page.locator(".sidebar").boundingBox();
       expect(column).not.toBeNull();
       expect(column!.width).toBeLessThan(296);
@@ -821,8 +873,8 @@ test.describe("三栏的窄端", () => {
         ([key, value]) => localStorage.setItem(key, value),
         [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
       );
-      await page.setViewportSize({ width: 1199, height: 800 });
-      await installMockApi(page, { sessions: [makeSession()] });
+      await page.setViewportSize({ width: 1207, height: 800 });
+      await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
       await page.goto("/");
       await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
       await expect(page.locator(".sidebar")).toBeVisible();
@@ -844,13 +896,13 @@ test.describe("三栏的窄端", () => {
       expect(sendBox!.x + sendBox!.width).toBeLessThanOrEqual(mainBox!.x + mainBox!.width + 1);
     });
 
-    test(`${locale}: at 1200 the three columns stand together`, async ({ page }) => {
+    test(`${locale}: at 1208 the three columns stand together`, async ({ page }) => {
       await page.addInitScript(
         ([key, value]) => localStorage.setItem(key, value),
         [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
       );
-      await page.setViewportSize({ width: 1200, height: 800 });
-      await installMockApi(page, { sessions: [makeSession()] });
+      await page.setViewportSize({ width: 1208, height: 800 });
+      await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
       await page.goto("/");
       await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
       await page.getByRole("button", { name: toggle }).click();
@@ -867,7 +919,7 @@ test.describe("三栏的窄端", () => {
         [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
       );
       await page.setViewportSize({ width: 1280, height: 800 });
-      await installMockApi(page, { sessions: [makeSession()] });
+      await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
       await page.goto("/");
       await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
       await page.getByRole("button", { name: toggle }).click();
@@ -889,7 +941,7 @@ test.describe("三栏的窄端", () => {
         [LOCALE_KEY, locale === "en" ? "en" : "zh-CN"] as const,
       );
       await page.setViewportSize({ width: 960, height: 800 });
-      await installMockApi(page, { sessions: [makeSession()] });
+      await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
       await page.goto("/");
       await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
       await expect(page.locator(".sidebar")).toBeVisible();

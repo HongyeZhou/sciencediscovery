@@ -51,6 +51,7 @@ import {
   TOKEN_STORAGE_KEY,
   installMockApi,
   makeSession,
+  makeSessionWithTranscript,
   revealAndClick,
   type FileContent,
   type MockOptions,
@@ -126,7 +127,7 @@ function files(...entries: readonly (readonly [string, FileContent])[]): {
 
 /** Open the workspace panel, switch it to the workspace files and open one of them. */
 async function openFile(page: Page, options: MockOptions, path: string, locale: "en" | "zh" = "zh"): Promise<Locator> {
-  await installMockApi(page, { sessions: [makeSession()], ...options });
+  await installMockApi(page, { sessions: [makeSessionWithTranscript()], ...options });
   await page.goto("/");
   await page.getByRole("button", { name: WORDS[locale].panel }).click();
   const panel = page.locator(".workspace-panel");
@@ -264,7 +265,7 @@ test.describe("全屏阅读", () => {
       await expect(panel.getByRole("button", { name: WORDS.zh.open })).toBeFocused();
     });
 
-    await journey.step("全屏时收起面板", "面板整块收起，对话栏恢复响应；再打开面板时它回到右侧原来的宽度。", async () => {
+    await journey.step("全屏时收起面板", "面板整块收起，对话栏恢复响应；再打开时落在产物页签的紧凑列表，回到工作区页签仍是原来的读取宽度。", async () => {
       await panel.getByRole("button", { name: WORDS.zh.open }).click();
       await expect(panel).toHaveClass(/is-fullscreen/u);
       await panel.getByRole("button", { name: "收起面板" }).click();
@@ -274,6 +275,12 @@ test.describe("全屏阅读", () => {
       await page.getByRole("button", { name: WORDS.zh.panel }).click();
       await expect(panel).toBeVisible();
       await expect(panel).not.toHaveClass(/is-fullscreen/u);
+      // Closing the panel resets the group to 产物 (App's `collapsePanel`), and
+      // no artifact is open, so the panel comes back as the compact list. The
+      // file document is still open in 工作区, and showing it returns the width
+      // the reader was reading at.
+      await expect(panel).toHaveClass(/is-compact/u);
+      await panel.getByRole("tab", { name: "工作区" }).click();
       const reopened = await layout(page);
       expect(reopened.panel.width).toBeCloseTo(before.panel.width, 1);
     });
@@ -515,7 +522,7 @@ test.describe("全屏阅读", () => {
     await installMockApi(page, {
       artifactContents: { "artifact-1-v3": REPORT },
       artifacts: versions,
-      sessions: [makeSession()],
+      sessions: [makeSessionWithTranscript()],
     });
     await page.goto("/");
     await page.getByRole("button", { name: WORDS.zh.panel }).click();

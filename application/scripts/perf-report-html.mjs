@@ -5,23 +5,36 @@
 //
 // INPUT: a directory holding the gate JSON files the runner wrapper
 // collected (any subset is loadable; a missing file reads as "not run",
-// never as green):
-//   size.json        perf-size-gate.mjs        (kind "size")
-//   install.json     perf-install-gate-mac.sh  (kind "install")
-//   sessions.json    perf-gate.mjs             (kind "sessions", 1-2 judged sessions)
-//   uninstall.json   perf-uninstall-check-mac.sh (kind "uninstall")
-//   smoke-paths.json perf-smoke-mac.sh         (throwaway path hand-off, D7)
-//   trend.json       OPTIONAL history hand-off (CI artifact chain). When
-//                    present its per-run entries extend the sparkline
+// never as green). Names come from lib/perf-metrics-files.mjs — never
+// hard-coded here; the pre-rename names (size.json / install.json /
+// sessions.json / uninstall.json / smoke-paths.json / trend.json) are still
+// READ as a fallback so 14-day-old artifacts keep rendering:
+//   perf-1-installer-size-<plat>.json        perf-1-installer-size.mjs  (kind "size")
+//   perf-2-install-duration-<plat>.json      perf-2-install-duration-mac.sh / -win.ps1 (kind "install")
+//   perf-3-cold-start-<plat>.json            perf-gate.mjs (first session, non-api rows)
+//   perf-4-warm-start-<plat>.json            perf-gate.mjs (warm session, non-api rows)
+//   perf-5-first-chat-<plat>.json            perf-gate.mjs (api-domain rows + e2e ledger)
+//   perf-6-uninstall-residue-<plat>.json     perf-6-uninstall-residue-mac.sh / -win.ps1 (kind "uninstall")
+//   perf-6-residue-scan-targets-<plat>.json  perf-smoke-mac.sh (throwaway path hand-off, D7)
+//   perf-history-<plat>.json                 OPTIONAL history hand-off (CI artifact chain).
+//                    When present its per-run entries extend the sparkline
 //                    history; local runs fall back to sibling timestamped
 //                    dirs (see "trend history" below).
 //   *.log            any *.log in the dir is folded into a collapsible
 //                    evidence panel (perf-gate human report, gate stdout)
 //
+// Each of those may instead arrive under the pre-rename name
+// (size.json / install.json / sessions.json / uninstall.json /
+// smoke-paths.json / trend.json). Both conventions load, new name first, and
+// every platform tag the shared table knows is tried. A missing file reads as
+// "not run" either way, so a name that fails to load looks exactly like a
+// gate that never ran; that is why the candidates are enumerated in
+// lib/perf-metrics-files.mjs rather than discovered here.
+//
 // TREND HISTORY (sparkline data source — the reason this report has curves):
-//   1. trend.json in <json-dir> (CI: two-strike re-chains the previous
-//      runs' entries into it, capped at 30) — each entry's gate rows are
-//      one data point per component.
+//   1. perf-history-<plat>.json in <json-dir> (CI: two-strike re-chains the
+//      previous runs' entries into it, capped at 30) — each entry's gate
+//      rows are one data point per component.
 //   2. sibling dirs named ^\d{8}-\d{6}$ next to <json-dir> (the local
 //      one-click run's release/perf-local/<stamp>/ layout) — each dir's
 //      gate JSONs are one run's points.
@@ -48,6 +61,19 @@
 import { readFileSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { dirname, join, basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  readMetricDoc,
+  readSessionsView,
+  metricFileName,
+  writerPlatform,
+  METRIC_IDS,
+  CHAT_ROWS,
+} from "./lib/perf-metrics-files.mjs";
+// The per-metric prose lives in ONE module so this report and the real-install
+// report cannot describe the same metric differently. ⑤ in particular is a
+// single window row, never a sum of its nested segments — a renderer that
+// restates that in its own words is how the two drift apart.
+import { glossaryHtml, cardDerivationHtml } from "./lib/perf-metric-glossary.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -103,22 +129,61 @@ const jsonDir = resolve(positional[0]);
 if (!existsSync(jsonDir)) failUsage(`json dir not found: ${jsonDir}`);
 
 // --- load what is there (missing files read as not-run, never green) ------------
-function loadJson(name) {
-  const p = join(jsonDir, name);
-  if (!existsSync(p)) return null;
-  try {
-    return JSON.parse(readFileSync(p, "utf8"));
-  } catch (e) {
-    // F19: a corrupt gate output is a "not run" with a reason, NOT a usable
-    // document — treating it as one fed the false-green headline.
-    return { parseError: e.message, path: p, kind: "corrupt" };
+// Every metric is read through the shared name table (new name first, legacy
+// name as fallback), so a 14-day-old artifact still renders. The doc shapes
+// this renderer consumes are unchanged — only where they are read from moved.
+//
+// ③④⑤ arrive as ONE session array: `readSessionsView` reassembles the three
+// files (or hands back a legacy `sessions.json` whole), which is why the ⑤
+// two-round merge and every fix inside it (F24/F27/F28/F29/F30) need no change.
+// A corrupt file still comes back as `{ parseError, path, kind: "corrupt" }`
+// (F19: a bad gate output is a "not run" with a reason, never a usable doc).
+//
+// There is deliberately no per-platform name list here. An earlier version of
+// this renderer hard-coded `perf-<id>-linux.json` beside each legacy name;
+// that list knew one platform, so the same metric was discoverable on Linux and
+// invisible on win/mac. `readMetricDoc` tries EVERY platform tag the shared
+// table knows, which is what makes a dir downloaded on any machine readable.
+const metricDocOf = (id) => readMetricDoc(jsonDir, id)?.doc ?? null;
+const sizeDoc = metricDocOf("1-installer-size");
+const installDoc = metricDocOf("2-install-duration");
+const uninstallDoc = metricDocOf("6-uninstall-residue");
+const smokePaths = metricDocOf("6-residue-scan-targets");
+const sessionsView = readSessionsView(jsonDir);
+const sessionsDoc = sessionsView.doc;
+// ③④⑤ no longer share a file, so each card's reason must name ITS OWN file
+// (`perf-3-cold-start-win.json`, not "sessions.json" — that name is gone and
+// pointing a reader at it sends them looking for a file the artifact never
+// had). When the metric really was read from a legacy `sessions.json` the
+// reader still gets the truth: readMetricDoc hands back the file it opened.
+const sessionMetricFile = (id) => readMetricDoc(jsonDir, id)?.file ?? metricFile(id);
+// The platform tag for the 未运行 reasons. A reason names the file that was
+// NOT found, so the name has to carry THIS artifact's platform — a hard-coded
+// "win" would tell a mac reader to look for a file that never existed.
+//
+// Order, most authoritative first:
+//   1. a platform tag already seen on a file that WAS read in this dir;
+//   2. the D3 machine tag (SD_PERF_MACHINE, e.g. macos-15-arm64);
+//   3. the process's own platform;
+//   4. "win" — only reachable on a dir with nothing in it and no machine tag.
+const platformTag = (() => {
+  for (const id of METRIC_IDS) {
+    const m = /-(win|mac|linux)\.json$/.exec(readMetricDoc(jsonDir, id)?.file ?? "");
+    if (m) return m[1];
   }
-}
-const sizeDoc = loadJson("size.json");
-const installDoc = loadJson("install.json");
-const sessionsDoc = loadJson("sessions.json");
-const uninstallDoc = loadJson("uninstall.json");
-const smokePaths = loadJson("smoke-paths.json");
+  for (const doc of [sizeDoc, installDoc, uninstallDoc, sessionsDoc]) {
+    const tag = String(doc?.machine ?? "").toLowerCase();
+    if (tag.includes("win")) return "win";
+    if (tag.includes("mac") || tag.includes("darwin") || tag.includes("osx")) return "mac";
+    if (tag.includes("linux")) return "linux";
+  }
+  try {
+    return writerPlatform();
+  } catch {
+    return "win";
+  }
+})();
+const metricFile = (id) => readMetricDoc(jsonDir, id)?.file ?? metricFileName(id, platformTag);
 
 // fold *.log files (max 200KB each, evidence panels)
 const logFiles = [];
@@ -143,13 +208,28 @@ const VERDICT_COLOR = {
   skipped: "#64748b",
   "not-judged": "#94a3b8",
 };
+// `not-judged` reads 未判定, matching real-install-report.mjs. The two
+// renderers carry separate tables, so the same verdict key wore two names
+// (未判定 there, 未测量 here) and a reader comparing ①/② across the two reports
+// could take them for two different states.
+//
+// 未判定 says only that no verdict was reached — never WHY, because the sources
+// disagree about the reason (an exit-3 size doc whose manifest lacks a piece, a
+// blocked row, an empty group) and the note column states each one precisely.
+//
+// Note what this label is NOT: the meta line's 未测量 N/6 counts whole
+// UNMEASURED groups and stays 未测量, as does the ⑤ exemption badge and the
+// skipped-row note fallback — those genuinely mean nothing was measured. The
+// badge is different: worstRowVerdict puts it on a card that can carry measured
+// rows, so 未测量 there contradicted the 554.2MB printed under it (the card-level
+// form of the F20 contradiction).
 const VERDICT_LABEL = {
   ok: "通过",
   regression: "回归预警",
   hang: "超时/超标",
   blocked: "被上游阻塞",
   skipped: "跳过（合理）",
-  "not-judged": "未测量",
+  "not-judged": "未判定",
 };
 
 function esc(s) {
@@ -180,24 +260,106 @@ function verdictBadge(v) {
   return `<span class="badge" style="background:${c}1a;color:${c};border:1px solid ${c}55">${esc(l)}</span>`;
 }
 
-const API_DOMAIN_COMPONENTS = [
-  "run-enqueue", "run-schedule", "agent-build", "skills-list",
-  "skills-import", "model-dispatch", "first-byte", "recording-done",
-];
-// first-chat-e2e is the NINTH api-domain row and is not in the list above, so
-// it has to be named here. The ③④ cards filter their rows against
-// API_DOMAIN_COMPONENTS to keep the shell-domain launch components alone, and
-// an e2e row that slipped through that filter appeared in BOTH the launch cards
-// and ⑤ — measured on the 2026-12-07 run, a warm launch that ran no chat at all
-// carried "first-chat-e2e" with the first chat's window. One measurement, two
-// sections, and in ④ the wrong one.
-const CHAT_ONLY_COMPONENTS = [...API_DOMAIN_COMPONENTS, "first-chat-e2e"];
+// The api-domain rows are named by the SHARED table, not a local copy: this
+// renderer splits a session's rows into the ③④ launch cards and ⑤, and the
+// writers split the same rows into files — if the two lists ever drifted, a row
+// would be filed under one metric and rendered under another. CHAT_ROWS is the
+// nine rows (the eight segments plus the e2e window) both sides agree on.
+const CHAT_ONLY_COMPONENTS = CHAT_ROWS;
+
+// What each component MEASURES, in the report's own words. A row that says
+// "agent-build 2.6s" is a number without a claim: the reader cannot tell
+// whether it is a sum, a span or a sample, nor which product moment it
+// brackets. These entries name the two events the span is taken between, so
+// every number in the table can be read back to the log line that produced it.
+const COMPONENT_GLOSS = {
+  "shell-boot": "壳进程从加载模块到拉起技术栈",
+  "unpack": "首次运行解包运行时载荷（热启动会短路，刻意报缺失）",
+  "runner-ready": "runner 进程从 spawn 到健康",
+  "memory-graph-ready": "记忆图服务从 spawn 到健康",
+  "evolve-ready": "Evolve 服务从 spawn 到健康",
+  "api-ready": "技术栈 spawn API → 壳自己的 HEALTH-200 探针返回",
+  "jw-ready": "JiuwenSwarm 从 spawn 到 IS-UP",
+  "agent-ready": "壳从加载模块到 AGENT-READY",
+  "shell-ui": "AGENT-READY → loadUi-loadURL（UI 开始加载）",
+  "warmup-done": "AGENT-READY → 预热发起首个对话",
+  "run-enqueue": "API 接受提问 → 入队完成",
+  "run-schedule": "调度器接手 → 调度完成",
+  "agent-build": "构建 agent → 构建完成（内含 skills-list 与 skills-import）",
+  "skills-list": "列出技能清单（嵌套在 agent-build 内）",
+  "skills-import": "导入技能（嵌套在 agent-build 内）",
+  "model-dispatch": "模型网关发出请求 → 首个阶段完成（嵌套在 first-byte 内）",
+  "first-byte": "首个回答字节进入 → 该段完成（内含 model-dispatch）",
+  "recording-done": "录制收尾（嵌套在首字节之后的 tail 内）",
+  "first-chat-e2e": "★ 大指标：run-enqueue-enter → run 终态标记 的墙钟跨度（非各段相加）",
+  // The three gates below are SHARED: perf-size-gate.mjs weighs mac/win
+  // installers and this PR's Linux binary with the same renderer, and the
+  // install/residue gates differ per platform in what they actually sweep.
+  // So these entries name only WHAT is measured, never HOW — no "always ok",
+  // no argv, no "does the directory still exist". An implementation detail in
+  // a gloss becomes a false statement the moment that implementation changes,
+  // and on the other two platforms it already was one: mac's port sweep uses
+  // lsof and can judge `hang` (perf-uninstall-check-mac.sh:150), and win's
+  // data footprint counts ENTRIES under the install dir, where an install
+  // directory that survives EMPTY is not residue (perf-uninstall-check-win.ps1).
+  // Platform-specific facts stay in each row's own `note`, which the producing
+  // gate writes — Linux's ports row already carries
+  // "extract-only path; serve not started by this gate".
+  "installer": "安装包体积（MB）",
+  "backend": "后端载荷体积（MB）",
+  "envs-template": "环境模板体积（MB）",
+  "python": "Python 运行时体积（MB）",
+  "micromamba": "micromamba 体积（MB）",
+  "install-extract": "用户显式解包（`extract --to`）的墙钟耗时",
+  "install-dit": "macOS 用 `ditto` 拷入应用的墙钟耗时",
+  "install-nsis": "Windows 静默安装（NSIS）的墙钟耗时",
+  "processes": "残留进程数（卸载后仍指向安装位置或数据目录的进程）",
+  "ports": "监听端口占用（仍由本应用进程持有的监听套接字数）",
+  "data-footprint": "数据残留（安装位置或数据目录里还剩多少东西）",
+};
+
+// The first-chat window is NOT the sum of the eight segments, and a report
+// that lets it look like one is wrong in a way the numbers hide: on the
+// 2026-12-10 x64 run the nine rows add up to 10338ms against a 5048ms window,
+// so a reader who sums the column is off by 104.8%.
+//
+// What the window IS: the wall-clock span from run-enqueue-enter to the run's
+// terminal mark. What DOES add up is a disjoint partition of that span — four
+// instrumented segments, three explicitly named idle gaps between them, and
+// the tail after the first answer byte. `sumMs === windowMs` with residual 0
+// is the checkable form of that claim, and the gate fails the run when the
+// residual is not 0 (accountingVerdict).
+//
+// The four NESTED segments are measured and reported but never added: their
+// containment is exactly why the column cannot be summed.
+const FIRST_CHAT_PARTITION_GLOSS = {
+  "run-enqueue": "API 接受提问 → 入队完成",
+  "idle:enqueue->schedule": "间隙：入队完成 → 调度器接手",
+  "run-schedule": "调度器接手 → 调度完成",
+  "idle:schedule->build": "间隙：调度完成 → 开始构建 agent",
+  "agent-build": "构建 agent（内含两个 skills 段）",
+  "idle:build->first-byte": "间隙：构建完成 → 首个回答字节",
+  "first-byte": "首个回答字节（内含 model-dispatch）",
+  "tail:first-byte->run-end": "首字节之后到 run 终态：后续轮次 + 录制 + 收尾（内含 recording-done）",
+};
+const FIRST_CHAT_NESTED_GLOSS = {
+  "skills-list": "已含在 agent-build 内，不参与求和",
+  "skills-import": "已含在 agent-build 内，不参与求和",
+  "model-dispatch": "已含在 first-byte 内，不参与求和",
+  "recording-done": "已含在 tail 内，不参与求和",
+};
 
 function rowHtml(r, unit = "ms") {
   const val = unit === "MB" ? fmtMB(r.durationMs) : fmtMs(r.durationMs);
   const note = r.note || r.missing || (r.blockedBy ? `blocked by ${r.blockedBy}` : "");
+  // The gloss travels with the row. A reader looking at "agent-build 2.6s"
+  // should not have to scroll to a separate table to learn what it brackets,
+  // and a collapsed card at the bottom of the page is not a place anyone
+  // looks while reading a number. The component name's own markup is left
+  // exactly as it was — existing row-shape assertions match `<td>name</td>`.
+  const gloss = COMPONENT_GLOSS[r.component];
   return `<tr>
-  <td>${esc(r.component)}</td>
+  <td>${esc(r.component)}${gloss ? `<div class="row-gloss">${esc(gloss)}</div>` : ""}</td>
   <td>${val}</td>
   <td>${esc(r.budget ?? "—")}</td>
   <td>${verdictBadge(r.verdict)}</td>
@@ -232,24 +394,29 @@ function gateRowsFromDir(dir) {
   let sawRows = false;
   let machine = null;
   let generatedAt = null; // the run's own timestamp — the current run's x label
-  for (const [name, pick] of [
-    ["size.json", (d) => d.rows || []],
-    ["install.json", (d) => d.rows || []],
-    ["uninstall.json", (d) => d.rows || []],
-    ["sessions.json", (d) => (d.sessions || []).flatMap((s) => s.rows || [])],
-  ]) {
-    const p = join(dir, name);
-    if (!existsSync(p)) continue;
-    try {
-      const doc = JSON.parse(readFileSync(p, "utf8"));
-      if (!machine && typeof doc.machine === "string" && doc.machine) machine = doc.machine;
-      if (!generatedAt && typeof doc.generatedAt === "string" && doc.generatedAt) generatedAt = doc.generatedAt;
-      for (const r of pick(doc) || []) {
-        if (!r || !r.component) continue;
-        sawRows = true;
-        out.push(r);
-      }
-    } catch {}
+  // ①②⑥ are read one metric at a time; ③④⑤ go through the session view, which
+  // reassembles the three files (or hands back a legacy `sessions.json` whole).
+  // Reading each of the three separately would open a legacy `sessions.json`
+  // three times and file every row three times — the curve would show a run
+  // three times over. The view is what guarantees "each row exactly once".
+  const docs = [];
+  for (const id of ["1-installer-size", "2-install-duration", "6-uninstall-residue"]) {
+    const hit = readMetricDoc(dir, id);
+    if (hit && hit.doc && !hit.doc.parseError) docs.push(hit.doc);
+  }
+  const view = readSessionsView(dir);
+  if (view.doc && !view.doc.parseError) docs.push(view.doc);
+  for (const doc of docs) {
+    if (!machine && typeof doc.machine === "string" && doc.machine) machine = doc.machine;
+    if (!generatedAt && typeof doc.generatedAt === "string" && doc.generatedAt) generatedAt = doc.generatedAt;
+    const rows = Array.isArray(doc.sessions)
+      ? doc.sessions.flatMap((s) => s.rows || [])
+      : doc.rows || [];
+    for (const r of rows) {
+      if (!r || !r.component) continue;
+      sawRows = true;
+      out.push(r);
+    }
   }
   return sawRows ? { rows: out, machine, generatedAt } : null;
 }
@@ -496,7 +663,7 @@ function bigChartSvg(series, opts = {}) {
 // trendSectionHtml (the note under the section title) and the card header.
 let currentMachineTag = null; // the CURRENT run's D3 machine tag, if any
 let machineFiltered = 0; // runs dropped from the curve chain (other machines)
-const trendDoc = loadJson("trend.json");
+const trendDoc = readMetricDoc(jsonDir, "history")?.doc ?? null;
 const historyRuns = (() => {
   let runs = []; // { label, rows, machine? } — rows: flat gate rows of that run
   // F38: a malformed trend entry must degrade to "no history", never take
@@ -700,13 +867,19 @@ function worstRowVerdict(rows) {
   return "ok";
 }
 
-function docWithRows(doc, id, title, unit, makeHint) {
+function docWithRows(doc, id, title, unit, makeHint, metricId = null) {
   if (!doc) {
-    groups.push({ id, title, unit, rows: [], judged: false, reason: "未运行（文件不存在）" });
+    // Name the file that was NOT found — a reader can go look for it in the
+    // artifact instead of guessing which of the eight files is missing.
+    const why = metricId
+      ? `未运行（${metricFile(metricId)} 不存在）`
+      : "未运行（文件不存在）";
+    groups.push({ id, title, unit, rows: [], judged: false, reason: why });
     return;
   }
   if (doc.parseError) {
-    groups.push({ id, title, unit, rows: [], judged: false, reason: `解析失败：${doc.parseError}` });
+    const file = metricId ? `${metricFile(metricId)} ` : "";
+    groups.push({ id, title, unit, rows: [], judged: false, reason: `${file}解析失败：${doc.parseError}` });
     return;
   }
   const rows = doc.rows || [];
@@ -715,8 +888,21 @@ function docWithRows(doc, id, title, unit, makeHint) {
   groups.push({ id, title, unit, rows, judged: true, hint: makeHint() });
 }
 
-docWithRows(sizeDoc, "size", "① 安装包大小", "MB", () => `installer ${sizeDoc.installer?.mb ?? "—"}MB · platform ${sizeDoc.platform ?? "—"}`);
-docWithRows(installDoc, "install", "② 安装时长", "ms", () => `ditto 计时 · ${basename(installDoc.installer || "")}`);
+docWithRows(sizeDoc, "size", "① 安装包大小", "MB", () => `installer ${sizeDoc.installer?.mb ?? "—"}MB · platform ${sizeDoc.platform ?? "—"}`, "1-installer-size");
+// ②'s automation line is not the same shape on both platforms, and the hint
+// must not claim it is: macOS times a `ditto` copy into a temp dir, Windows
+// times a real NSIS /S install to the installer process's exit. Which one ran
+// is readable from the row's own component (`install-dit` / `install-nsis`),
+// so the hint branches on the document instead of hard-coding ditto. An
+// unrecognised component falls back to a neutral label rather than naming a
+// tool that did not run.
+const installTimerLabel = (doc) => {
+  const component = doc?.rows?.[0]?.component;
+  if (component === "install-nsis") return "NSIS /S 计时";
+  if (component === "install-dit") return "ditto 计时";
+  return "安装计时";
+};
+docWithRows(installDoc, "install", "② 安装时长", "ms", () => `${installTimerLabel(installDoc)} · ${basename(installDoc.installer || "")}`, "2-install-duration");
 
 // ③④ first / warm sessions, ⑤ the api-domain rows split OUT of them (F24:
 // all six groups always render — a single-session doc used to drop ④
@@ -725,8 +911,8 @@ docWithRows(installDoc, "install", "② 安装时长", "ms", () => `ditto 计时
 // no-chat smoke exemption reports them skipped, which is the verdict
 // layer's own design decision — relayed, not laundered.
 const SESSION_GROUPS = [
-  { kind: "first", title: "③ 首次初始化" },
-  { kind: "warm", title: "④ 热启动" },
+  { kind: "first", title: "③ 首次初始化", metricId: "3-cold-start" },
+  { kind: "warm", title: "④ 热启动", metricId: "4-warm-start" },
 ];
 const sessionsPresent = sessionsDoc && !sessionsDoc.parseError;
 const judgedSessions = sessionsPresent ? (sessionsDoc.sessions || []) : [];
@@ -761,19 +947,28 @@ for (const spec of SESSION_GROUPS) {
       hint: s.note || `${ok} ok / ${reg} regression / ${hang} hang`,
     });
   } else if (sessionsPresent) {
-    // the doc exists but this session kind is absent — measured less than
-    // the chain expects; judged: false keeps the banner honest (F1 shape).
+    // The session view loaded, but this kind is not in it — measured less
+    // than the chain expects; judged: false keeps the banner honest (F1).
+    //
+    // Naming a file here would MISLEAD in the legacy case: all three metrics
+    // read the SAME `sessions.json`, so that file DOES exist — it simply
+    // holds no session of this kind. Say what happened instead.
     groups.push({
       id: `session-${spec.kind}`, title: spec.title, unit: "ms", rows: [],
       judged: false,
       reason: judgedSessions.length === 0
         ? "无 session 被判定（F1：宁可红，不可假绿）"
-        : `sessions.json 无 ${spec.kind} 会话（smoke 只跑了一轮或该轮未判定）`,
+        : spec.kind === "warm"
+          ? "未运行（单轮冒烟只测了首次初始化）"
+          : "未运行（单轮冒烟只测了热启动）",
     });
   } else {
+    // A corrupt ③④⑤ file fails the WHOLE session view (readSessionsView
+    // hands back the first corrupt one with its real file name), so the
+    // name shown is the file that is actually broken.
     const why = sessionsDoc?.parseError
-      ? `sessions.json 解析失败：${sessionsDoc.parseError}`
-      : "未运行（sessions.json 不存在）";
+      ? `${sessionsDoc.file ?? sessionMetricFile(spec.metricId)} 解析失败：${sessionsDoc.parseError}`
+      : `未运行（${sessionMetricFile(spec.metricId)} 不存在）`;
     groups.push({ id: `session-${spec.kind}`, title: spec.title, unit: "ms", rows: [], judged: false, reason: why });
   }
 }
@@ -853,13 +1048,13 @@ for (const spec of SESSION_GROUPS) {
     groups.push({ id: "first-chat", title: "⑤ 首对话", unit: "ms", rows: [], judged: false, reason: "无 first 会话承载 api 域判定" });
   } else {
     const why = sessionsDoc?.parseError
-      ? `sessions.json 解析失败：${sessionsDoc.parseError}`
-      : "未运行（sessions.json 不存在）";
+      ? `${sessionsDoc.file ?? sessionMetricFile("5-first-chat")} 解析失败：${sessionsDoc.parseError}`
+      : `未运行（${sessionMetricFile("5-first-chat")} 不存在）`;
     groups.push({ id: "first-chat", title: "⑤ 首对话", unit: "ms", rows: [], judged: false, reason: why });
   }
 }
 
-docWithRows(uninstallDoc, "uninstall", "⑥ 卸载残留", "ms", () => "进程 / 端口 / 数据目录足迹扫描");
+docWithRows(uninstallDoc, "uninstall", "⑥ 卸载残留", "ms", () => "进程 / 端口 / 数据目录足迹扫描", "6-uninstall-residue");
 
 // cards = groups with per-card worst verdict for the badge
 const cards = groups.map((g) => ({ ...g, worst: worstRowVerdict(g.rows) }));
@@ -895,10 +1090,104 @@ const overallMeta = `hang ${overallHang} · regression ${overallRegression} · �
 // renders them too, with the card badge relaying worstRowVerdict — the
 // verdict layer judged those rows skipped, and 跳过（合理） is its own
 // label, never laundered into 未测量)
+// The accounting block for ⑤. Rendered only when the ledger is COMPLETE — an
+// incomplete sum compared against a window is the "looks measured, means
+// nothing" shape the verdict layer refuses, so an incomplete ledger prints no
+// equality at all (the row's own missing event is named instead).
+//
+// Two tables, because the two questions are different:
+//   ① 大指标从哪来 — the disjoint partition, whose sum IS the window.
+//   ② 哪些段不能相加 — the nested segments, measured but never added.
+// Plus the arithmetic that makes the caveat concrete: what summing the whole
+// column would have produced on THIS run.
+function accountingHtml(acct, apiRows) {
+  if (!acct || !acct.complete) return "";
+  const segs = acct.parts.filter((p) => p.kind === "segment");
+  const gaps = acct.parts.filter((p) => p.kind === "gap");
+  const segSum = segs.reduce((a, p) => a + p.ms, 0);
+  const gapSum = gaps.reduce((a, p) => a + p.ms, 0);
+  const partRow = (p) => `<tr class="${p.kind === "gap" ? "gap-row" : ""}">
+  <td>${esc(p.key)}</td>
+  <td>${p.kind === "gap" ? "间隙" : "分段"}</td>
+  <td class="num">${fmtMs(p.ms)}</td>
+  <td class="note">${esc(FIRST_CHAT_PARTITION_GLOSS[p.key] || "")}</td>
+</tr>`;
+  const nestedRow = (n) => `<tr>
+  <td>${esc(n.key)}</td>
+  <td class="num">${fmtMs(n.ms)}</td>
+  <td>⊂ ${esc(n.inside)}</td>
+  <td class="note">${esc(FIRST_CHAT_NESTED_GLOSS[n.key] || "已含在外层段内，不参与求和")}</td>
+</tr>`;
+  // What a reader gets if they add the whole column. Measured on this run,
+  // not a hypothetical — the overage is the whole point.
+  const columnSum = (apiRows || [])
+    .filter((r) => typeof r.durationMs === "number")
+    .reduce((a, r) => a + r.durationMs, 0);
+  const overPct = acct.windowMs ? ((columnSum - acct.windowMs) / acct.windowMs) * 100 : 0;
+  return `<div class="acct">
+  <h4>大指标 <code>first-chat-e2e</code> 是怎么来的</h4>
+  <p class="acct-lead">它<b>不是</b>下面各行相加，而是<b>一个墙钟跨度</b>：从 <code>run-enqueue-enter</code>（API 接受提问）
+  到 <code>first-chat-run-end-mark</code>（run 走到终态），两点相减。</p>
+  <p class="acct-lead">真正能相加的是这个跨度的<b>不相交分区</b>——${segs.length} 个埋点分段 + ${gaps.length} 个具名间隙，
+  各自占一段互不重叠的区间，合起来正好盖满整窗：</p>
+  <table class="acct-table">
+    <thead><tr><th>分区项</th><th>类型</th><th>耗时</th><th>含义</th></tr></thead>
+    <tbody>
+      ${acct.parts.map(partRow).join("")}
+      <tr class="sum-row">
+        <td><b>合计</b></td>
+        <td>分段 ${fmtMs(segSum)} + 间隙 ${fmtMs(gapSum)}</td>
+        <td class="num"><b>${fmtMs(acct.sumMs)}</b></td>
+        <td class="note">整窗 ${fmtMs(acct.windowMs)} · 余量 ${acct.residualMs}ms（0 即对得上）</td>
+      </tr>
+    </tbody>
+  </table>
+  <h4>为什么不能把 9 行直接加起来</h4>
+  <p class="acct-lead">那 ${(apiRows || []).length} 行里有一部分是<b>嵌套</b>的——外层段已经包含内层段，相加会重复计算：</p>
+  <table class="acct-table">
+    <thead><tr><th>嵌套段</th><th>耗时</th><th>被谁包含</th><th>说明</th></tr></thead>
+    <tbody>${acct.nested.map(nestedRow).join("")}</tbody>
+  </table>
+  <p class="acct-warn">本次若把整列直接相加 = <b>${fmtMs(columnSum)}</b>，而真实整窗只有 <b>${fmtMs(acct.windowMs)}</b>
+  —— 多算 <b>${fmtMs(columnSum - acct.windowMs)}</b>（${overPct.toFixed(1)}%）。</p>
+</div>`;
+}
+
+// The COMPONENT glossary: every component name that appears anywhere in the
+// report, with the two events its span is taken between. Rendered once, OPEN —
+// the reader who wants to know what a row means is usually reading a number at
+// the top of the page, and a collapsed card at the bottom is not where they
+// will look. Each row also carries its own gloss inline (see rowHtml), so
+// this table is the full reference, not the only place the answer exists.
+//
+// Named for what it glosses, not just `glossaryHtml`: the METRIC-level
+// explainer imported from lib/perf-metric-glossary.mjs already owns that name
+// and answers a different question ("how is the card's big number derived" vs
+// "what two events does this row bracket"). Both render in the same document,
+// so two functions called `glossaryHtml` in one module was a duplicate
+// declaration — a SyntaxError, not a shadow.
+function componentGlossaryHtml() {
+  const entry = ([name, text]) => `<tr><td><code>${esc(name)}</code></td><td>${esc(text)}</td></tr>`;
+  return `<details class="card wide gloss" open>
+  <summary><span class="title">指标释义：每一行测的是什么</span><span class="chev">▾</span></summary>
+  <p class="hint">每一行都是<b>两个埋点事件之间的墙钟差</b>，不是采样也不是累加。起点 / 终点事件写在释义里，可回查日志原文。</p>
+  <table>
+    <thead><tr><th>组件</th><th>测的是什么</th></tr></thead>
+    <tbody>${Object.entries(COMPONENT_GLOSS).map(entry).join("")}</tbody>
+  </table>
+</details>`;
+}
+
 function cardSection(c) {
+  // The derivation line is printed in all three shapes, not just the judged
+  // one: a not-run card still has a metric, and "why is this card empty" and
+  // "what would this number have been" are different questions a reader asks
+  // at the same moment.
+  const derive = cardDerivationHtml(esc, c.id);
   if (!c.judged && c.rows.length === 0) {
     return `<section class="card">
   <header><span class="title">${esc(c.title)}</span>${verdictBadge("not-judged")}</header>
+  ${derive}
   <p class="hint">${esc(c.reason || "未运行")}</p>
 </section>`;
   }
@@ -909,6 +1198,7 @@ function cardSection(c) {
     const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
     return `<section class="card">
   <header><span class="title">${esc(c.title)}</span>${verdictBadge(worstRowVerdict(c.rows))}</header>
+  ${derive}
   <p class="hint">${esc(c.reason || "未运行")}</p>
   <table>
     <thead><tr><th>组件</th><th>测量值</th><th>预算</th><th>判定</th><th>备注</th></tr></thead>
@@ -919,11 +1209,13 @@ function cardSection(c) {
   const rowsHtml = c.rows.map((r) => rowHtml(r, c.unit)).join("");
   return `<section class="card">
   <header><span class="title">${esc(c.title)}</span>${verdictBadge(c.worst)}</header>
+  ${derive}
   <p class="hint">${esc(c.hint || "")}</p>
   <table>
     <thead><tr><th>组件</th><th>测量值</th><th>预算</th><th>判定</th><th>备注</th></tr></thead>
     <tbody>${rowsHtml}</tbody>
   </table>
+  ${c.accounting ? accountingHtml(c.accounting, c.rows) : ""}
 </section>`;
 }
 
@@ -1314,15 +1606,15 @@ const ciOverview = `
   <table>
     <thead><tr><th>指标</th><th>门禁</th><th>数据源</th><th>hang 线（绝对）</th><th>regression 线（基线×1.4）</th></tr></thead>
     <tbody>
-      <tr><td>① 安装包大小</td><td>perf-size-gate.mjs</td><td>DMG stat + version.json piecesMB</td><td>830MB（installer）</td><td>776MB</td></tr>
-      <tr><td>② 安装时长</td><td>perf-install-gate-mac.sh / win.ps1</td><td>ditto 计时 / NSIS /S 计时</td><td>180s</td><td>60.2s</td></tr>
-      <tr><td>③ 首次初始化</td><td>perf-gate.mjs（smoke round 1）</td><td>shell.log 时间线（19 组件）</td><td>per-component（见明细）</td><td>per-component</td></tr>
-      <tr><td>④ 热启动</td><td>perf-gate.mjs（smoke round 2）</td><td>同一日志的 warm session</td><td>per-component</td><td>per-component</td></tr>
-      <tr><td>⑤ 首对话</td><td>perf-gate.mjs（api 域 8 对）</td><td>api.log [api] sd-perf 打点</td><td>per-component</td><td>per-component</td></tr>
-      <tr><td>⑥ 卸载残留</td><td>perf-uninstall-check-*.sh/.ps1</td><td>进程/端口/数据足迹三扫描</td><td>存在即 fail</td><td>—</td></tr>
+      <tr><td>① 安装包大小</td><td>perf-1-installer-size.mjs</td><td>DMG stat + version.json piecesMB</td><td>830MB（installer）</td><td>776MB</td></tr>
+      <tr><td>② 安装时长</td><td>perf-2-install-duration-mac.sh / -win.ps1</td><td>ditto 计时 / NSIS /S 计时</td><td>180s</td><td>60.2s</td></tr>
+      <tr><td>③ 首次初始化</td><td>perf-gate.mjs（smoke round 1）</td><td>shell.log 时间线（10 项）</td><td>per-component（见明细）</td><td>per-component</td></tr>
+      <tr><td>④ 热启动</td><td>perf-gate.mjs（smoke round 2）</td><td>同一日志的 warm 会话（9 项）</td><td>per-component</td><td>per-component</td></tr>
+      <tr><td>⑤ 首对话</td><td>perf-gate.mjs（api 域 9 项）</td><td>api.log [api] sd-perf 打点</td><td>per-component</td><td>per-component</td></tr>
+      <tr><td>⑥ 卸载残留</td><td>perf-6-uninstall-residue-mac.sh / -win.ps1</td><td>进程/端口/数据足迹三扫描</td><td>存在即 fail</td><td>—</td></tr>
     </tbody>
   </table>
-  <p class="hint">两层判定：hang = 绝对线，单次超即红；regression = 基线×1.4，首跑 warn、两连击才 fail（CI 查上一 run 的 perf-metrics artifact 判连击）。判定日志随 run 落盘，trend.json 链随 artifact 传递。</p>
+  <p class="hint">两层判定：hang = 绝对线，单次超即红；regression = 基线×1.4，首跑 warn、两连击才 fail（CI 查上一 run 的 perf-metrics artifact 判连击）。判定日志随 run 落盘，perf-history-*.json 链随 artifact 传递。</p>
 </section>`;
 
 const html = `<!DOCTYPE html>
@@ -1363,6 +1655,26 @@ const html = `<!DOCTYPE html>
   .card header { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
   .card .title { font-weight: 600; font-size: 15px; }
   .card .hint { color: #64748b; font-size: 12px; margin: 4px 0 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  /* One-line derivation under a card's title. Prose, not the mono .hint class:
+     .hint carries file names and paths, and a sentence set in monospace at
+     12px is harder to read than the table it is explaining.
+     (No backticks in this comment: the whole stylesheet is one template
+     literal, so a backtick here would close it.) */
+  .card .derive { color: #0f172a; font-size: 13px; margin: 2px 0 8px; }
+  /* The top-of-report explainer. It sits OUTSIDE the .grid class on purpose: the
+     grid is two columns of equal cards, and a four-column table forced into one
+     of them would be unreadable. (Same backtick rule as above.) */
+  details.card.glossary { padding: 0; overflow: hidden; margin: 0 0 20px; }
+  details.card.glossary > summary { list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px;
+                                    padding: 14px 18px; user-select: none; }
+  details.card.glossary > summary::-webkit-details-marker { display: none; }
+  details.card.glossary > summary .chev { color: #64748b; font-size: 12px; margin-left: auto; transition: transform .15s ease; }
+  details.card.glossary:not([open]) > summary .chev { transform: rotate(-90deg); }
+  .glossary-lead { margin: 0 18px 10px; font-size: 13px; color: #0f172a; }
+  .glossary-table { margin: 0 18px 16px; width: auto; }
+  .glossary-table th[scope=row] { color: #0f172a; font-weight: 600; font-size: 13px; white-space: nowrap; }
+  .glossary-table td { font-size: 13px; max-width: 320px; }
+  .glossary-table td.trap { color: #64748b; }
   table { border-collapse: collapse; width: 100%; font-size: 13px; }
   th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }
   th { color: #64748b; font-weight: 500; font-size: 12px; }
@@ -1377,6 +1689,33 @@ const html = `<!DOCTYPE html>
   .trend-table td.num { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; white-space: nowrap; }
   .delta-up { color: #dc2626; font-weight: 500; }
   .delta-down { color: #16a34a; font-weight: 500; }
+  /* ⑤ accounting: where the big metric comes from, and why the column is not a sum */
+  .acct { margin-top: 14px; padding-top: 12px; border-top: 1px dashed #cbd5e1; }
+  .acct h4 { font-size: 13px; font-weight: 600; margin: 12px 0 6px; color: #0f172a; }
+  .acct h4:first-child { margin-top: 0; }
+  .acct-lead { font-size: 12px; color: #475569; margin: 0 0 8px; line-height: 1.7; }
+  .acct-table { margin-bottom: 10px; }
+  .acct-table tr.gap-row td { color: #94a3b8; }
+  .acct-table tr.gap-row td.num { color: #94a3b8; }
+  .acct-table tr.sum-row td { background: #f8fafc; border-top: 2px solid #cbd5e1; }
+  .acct-warn {
+    font-size: 12px; margin: 8px 0 0; padding: 8px 10px; line-height: 1.7;
+    background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; color: #92400e;
+  }
+  /* the gloss under each component name: what the span is taken between */
+  .row-gloss { font-size: 11px; color: #64748b; line-height: 1.5; margin-top: 2px; }
+  .row-gloss::before { content: "↳ "; color: #cbd5e1; }
+  /* the glossary fold: every component name, with the events its span brackets */
+  details.card.gloss { padding: 0; overflow: hidden; }
+  details.card.gloss > summary {
+    list-style: none; cursor: pointer; display: flex; align-items: center; gap: 10px;
+    padding: 14px 18px; user-select: none;
+  }
+  details.card.gloss > summary::-webkit-details-marker { display: none; }
+  details.card.gloss > summary .chev { color: #64748b; font-size: 12px; margin-left: auto; transition: transform 0.15s ease; }
+  details.card.gloss:not([open]) > summary .chev { transform: rotate(-90deg); }
+  details.card.gloss > .hint { margin: 0 18px 8px; }
+  details.card.gloss > table { margin: 0 18px 14px; width: auto; }
   /* collapsible trend cards + expandable row detail charts */
   details.card.trend { padding: 0; overflow: hidden; }
   details.card.trend > summary {
@@ -1477,12 +1816,19 @@ const html = `<!DOCTYPE html>
     <span class="meta">${esc(overallMeta)}</span>
   </div>
 
+  ${glossaryHtml(esc)}
+
   <div class="section-title">历史趋势曲线</div>
   ${trendSectionHtml()}
 
   <div class="section-title">六指标卡片</div>
   <div class="grid">
 ${cardsHtml}
+  </div>
+
+  <div class="section-title">指标释义</div>
+  <div class="grid">
+${componentGlossaryHtml()}
   </div>
 
   <div class="section-title">CI 体系总览</div>

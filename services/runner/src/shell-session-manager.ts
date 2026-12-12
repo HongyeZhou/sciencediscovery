@@ -46,10 +46,14 @@ import {
   spawnSandboxProcess,
   killSandboxProcess,
   truncateToBudget,
+  authorizedWorkspaceRoots,
+  effectiveWorkspaceQuota,
   validatedWorkspace,
   workspaceBindArguments,
   workspaceQuotaExceededMessage,
-  workspaceQuotaPrecheckMessage,
+  settleWorkspace,
+  workspaceLimitFor,
+  workspaceRecoveryLimitMessage,
   workspaceSnapshot,
   workspaceUsageBytes,
   type SandboxLaunch,
@@ -393,24 +397,23 @@ export class ShellSessionManager {
       || request.permissionEpoch.mounts[0]?.mode !== "read-write") {
       throw new Error("Persistent shell sessions accept exactly one read-write workspace mount");
     }
-    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, this.config.extraWorkspaceRoots);
+    const workspaceRoot = await validatedWorkspace(this.config.dataDir, request.workspaceRoot, authorizedWorkspaceRoots(this.config, request));
     const readOnlyWorkspaceRoot = request.readOnlyWorkspaceRoot
-      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, this.config.extraWorkspaceRoots)
+      ? await validatedWorkspace(this.config.dataDir, request.readOnlyWorkspaceRoot, authorizedWorkspaceRoots(this.config, request))
       : undefined;
     const skillRoots = await resolveSandboxSkillRoots(this.config.dataDir, workspaceRoot, request.skillPackagesRoot);
-    const maxWorkspaceBytes = resolveQuotaBytes(
+    const maxWorkspaceBytes = effectiveWorkspaceQuota(resolveQuotaBytes(
       request.maxWorkspaceBytes,
       this.config.maxWorkspaceBytes ?? DEFAULT_MAX_WORKSPACE_BYTES,
       "maxWorkspaceBytes",
-    );
+    ), request);
     const maxOutputBytes = resolveQuotaBytes(
       request.maxOutputBytes,
       this.config.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
       "maxOutputBytes",
     );
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaPrecheckMessage(maxWorkspaceBytes));
-    }
+    // A workspace already over its quota is admitted with its current size as the limit (#2279).
+    const workspaceLimit = await workspaceLimitFor(this.config.dataDir, workspaceRoot, maxWorkspaceBytes);
 
     const sessionId = request.permissionEpoch.sessionId;
     const agentKey = agentExecutionKey(sessionId, request.agentId);
@@ -457,12 +460,16 @@ export class ShellSessionManager {
     const before = await workspaceSnapshot(workspaceRoot);
     const startedAt = new Date().toISOString();
     let checkingQuota = false;
-    const quotaTimer = maxWorkspaceBytes > 0
+    const quotaTimer = workspaceLimit.whileRunning > 0
       ? setInterval(() => {
           if (checkingQuota) return;
           checkingQuota = true;
           void workspaceUsageBytes(workspaceRoot).then((bytes) => {
-            if (bytes > maxWorkspaceBytes) void shellSession!.stop(workspaceQuotaExceededMessage(maxWorkspaceBytes));
+            if (bytes > workspaceLimit.whileRunning) {
+              void shellSession!.stop(workspaceLimit.recovery
+                ? workspaceRecoveryLimitMessage(workspaceLimit.ceiling, 0, false)
+                : workspaceQuotaExceededMessage(workspaceLimit.ceiling));
+            }
           }).finally(() => { checkingQuota = false; });
         }, 100)
       : undefined;
@@ -475,12 +482,14 @@ export class ShellSessionManager {
         maxOutputBytes,
         signal,
       );
+    } catch (error) {
+      // A recovery execution that was stopped must not keep what it created either.
+      await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit).catch(() => undefined);
+      throw error;
     } finally {
       if (quotaTimer) clearInterval(quotaTimer);
     }
-    if (maxWorkspaceBytes > 0 && await workspaceUsageBytes(workspaceRoot) > maxWorkspaceBytes) {
-      throw new Error(workspaceQuotaExceededMessage(maxWorkspaceBytes));
-    }
+    await settleWorkspace(this.config.dataDir, workspaceRoot, workspaceLimit);
     // Sediment the post-eval shell state for later cross-language injection.
     // Skipped when the session died mid-eval (the exit trap still reported).
     if (!shellSession.isStopped) {

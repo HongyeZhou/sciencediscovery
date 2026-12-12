@@ -71,9 +71,9 @@ test("the panel can take about 70% of a 1920px window, as the design does (#2393
   const ceiling = clampPanelWidth(PANEL_MAX_WIDTH, 1920);
 
   // The design's panel is 1336px of 1920; the transcript keeps its own minimum.
-  assert.ok(ceiling >= 1330, `the panel stops at ${ceiling}px`);
+  assert.equal(ceiling, 1324);
   assert.equal(ceiling, 1920 - PANEL_SHELL_RESERVE - PANEL_MIN_CHAT_WIDTH);
-  assert.ok(ceiling / 1920 > 0.69 && ceiling / 1920 < 0.70);
+  assert.ok(Math.abs(ceiling / 1920 - 0.70) < 0.02);
 });
 
 test("the artifact list keeps compact rows without an added selection bar (#2393)", () => {

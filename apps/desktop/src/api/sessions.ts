@@ -16,6 +16,7 @@ import { ApiRequestError, type ApiClient } from "./client.js";
 import type {
   ArtifactVersionProvenance,
   CreateSessionRequest,
+  Environment,
   Project,
   RuntimeSettingsDetails,
   ScientificArtifact,
@@ -27,6 +28,7 @@ import type {
   SessionFileDiff,
   SessionListState,
   SessionRun,
+  SessionEnvironmentSelection,
   Subagent,
   UpdateSessionRequest,
   WorkspaceConflictPolicy,
@@ -64,10 +66,41 @@ export function ensureInbox(client: ApiClient): Promise<Project> {
 export async function createProject(
   client: ApiClient,
   name: string,
+  externalRoot?: string,
 ): Promise<{ firstSession: Session; project: Project }> {
   return client.request<{ firstSession: Session; project: Project }>("/api/projects", {
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, ...(externalRoot ? { externalRoot, workspaceKind: "external" } : {}) }),
     method: "POST",
+  });
+}
+
+/** Whether a Project's workspace is usable right now. A managed Project always
+ *  answers `exists: true`; an external one reports a moved or missing folder
+ *  instead of the app creating a new empty one. */
+export function getProjectWorkspace(
+  client: ApiClient,
+  projectId: string,
+): Promise<{
+  exists: boolean;
+  externalRoot?: string;
+  reason?: string;
+  workspaceKind: "managed" | "external";
+  writable: boolean;
+}> {
+  return client.request(`/api/projects/${encodeURIComponent(projectId)}/workspace`);
+}
+
+/** Point an external Project at another folder. The server validates the path
+ *  and refuses a managed Project: only the folder of an external Project can
+ *  be reassigned, and only through this explicit request. */
+export function updateProjectWorkspace(
+  client: ApiClient,
+  projectId: string,
+  externalRoot: string,
+): Promise<Project> {
+  return client.request<Project>(`/api/projects/${encodeURIComponent(projectId)}/workspace`, {
+    body: JSON.stringify({ externalRoot }),
+    method: "PUT",
   });
 }
 
@@ -122,6 +155,22 @@ export function updateSession(
  *  this so it opens on the values in force rather than on the global ones. */
 export function getSessionSettings(client: ApiClient, sessionId: string): Promise<RuntimeSettingsDetails> {
   return client.request<RuntimeSettingsDetails>(`/api/sessions/${encodeURIComponent(sessionId)}/settings`);
+}
+
+/** The environment choices offered to one Session. External records are global. */
+export function listExternalEnvironments(client: ApiClient): Promise<Environment[]> {
+  return client.request<Environment[]>("/api/environments");
+}
+
+export function updateSessionEnvironment(
+  client: ApiClient,
+  sessionId: string,
+  selection: SessionEnvironmentSelection,
+): Promise<RuntimeSettingsDetails> {
+  return client.request<RuntimeSettingsDetails>(`/api/sessions/${encodeURIComponent(sessionId)}/environment`, {
+    body: JSON.stringify(selection),
+    method: "PUT",
+  });
 }
 
 /** The only place a run id is available after the fact: `POST /messages`

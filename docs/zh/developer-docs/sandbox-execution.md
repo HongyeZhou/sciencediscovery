@@ -203,7 +203,7 @@ launch 具体做的事：
 
 - **同一 Workspace 单写**：同一物理 Workspace 的写入跨进程串行，不同 Workspace 可并行。执行进程退出并完成 CAS 快照/ref 提交后才释放租约；状态和日志查询不取写锁。
 - **配额**（可配置）：
-  - 工作区总量默认 **10 GiB**（`SCIENCE_AGENT_MAX_WORKSPACE_BYTES` / 系统设置 `runnerMaxWorkspaceBytes`）；**`0` = 不限制**。有限时执行前检查，执行中每 100 ms 轮询，超限 `SIGKILL`。
+  - 工作区总量默认 **10 GiB**（`SCIENCE_AGENT_MAX_WORKSPACE_BYTES` / 系统设置 `runnerMaxWorkspaceBytes`）；**`0` = 不限制**。有限时执行前检查，执行中每 100 ms 轮询，超限 `SIGKILL`。已经超限的工作区不会被拒绝（#2279）：其中的执行可以删除内容，或用同样大小或更小的文件替换现有文件，但不能让工作区超过它首次超限时的大小。Runner 会为该工作区记住这个大小，并且只下调它。让工作区变大的执行会失败，它创建的文件会被移除。如果变大的文件是原本就存在的文件，则在执行之外移除这部分内容或调高配额之前，这个工作区无法启动其他执行。
   - **无单文件配额**（`/health.maxFileBytes` 固定为 `0`）。
   - 执行输出默认保留 **1 GiB**（`SCIENCE_AGENT_MAX_OUTPUT_BYTES` / `runnerMaxOutputBytes`）；超限时截断首尾并标注，**不判失败**；`0` = 不截断。
   - 上传单文件默认 **1 GiB**、单次 multipart 请求默认 **10 GiB**（`uploadMaxFileBytes` / `uploadMaxRequestBytes`）；`0` = 不限制。
@@ -260,7 +260,9 @@ curl -s -X PUT -H "authorization: Bearer $TOKEN" -H "content-type: application/j
 
 HTTP `/execute`、`/execute-shell`、`/shell-executions` 在创建 Workspace 或启动代码之前拒绝 `kernelMode=persistent`。一次性授权也不再静默降级该请求。省略此字段或使用 `ephemeral`；长任务使用受管理 Shell Execution。
 
-持久解释器可能在一次调用返回后留下线程或子进程，越过 Workspace 写锁与快照提交边界继续写入。Linux ephemeral 执行在最终快照和释放租约前结束整个 Bubblewrap PID namespace。受管理后台 Execution 则在真实负载运行期间持续持有写入权；它不是可跨调用复用的交互式 Shell。
+持久解释器可能在一次调用返回后留下线程或子进程，越过 Workspace 写锁与快照提交边界继续写入。Linux ephemeral 执行在最终快照和释放租约前结束整个 Bubblewrap PID namespace。在 macOS 上，以及在 POSIX 系统的 `none` provider 上，每次执行使用独立的进程组，命令退出后 Runner 会终止该进程组中剩余的进程，因此后台进程同样无法在执行结束后继续存活；自行创建新会话的进程是例外（#2278）。Windows 的 `none` provider 没有进程组，仍然通过终止进程树来结束执行。受管理后台 Execution 则在真实负载运行期间持续持有写入权；它不是可跨调用复用的交互式 Shell。
+
+服务停止（`SIGTERM` 或 `SIGINT`）会取消所有仍在运行的执行，并在进程退出前把每一项记录为已取消，与请求取消走同一条路径。Runner 最多为此等待八秒；届时仍未结束的执行保持原状，Runner 以状态码 1 退出。`SIGHUP` 以同样的方式停止 socket 模式的 Runner，因为这种 Runner 属于启动它的 SSH 会话；监听端口的 Runner 不处理 `SIGHUP`。被直接杀死的 Runner 无法取消任何执行：在 macOS 和 `none` provider 上，正在运行的执行所启动的进程会留存到自行结束，下次启动时这些执行会被标记为 `unknown`，其工作区被隔离。
 
 历史 Session profile 不再注入。每次显式选择 cwd 与环境，需要的 export 和命令写在同一个脚本中。Python/R 内存不跨调用保留；Notebook 式共享内存不属于本次实现。
 

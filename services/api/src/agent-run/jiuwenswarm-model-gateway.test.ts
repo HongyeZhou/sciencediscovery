@@ -161,6 +161,84 @@ test("a run follows a model token rotated between its requests", async () => {
   } finally { await g.close(); }
 });
 
+test("a 401 invalid_token waits for the client's renewal and retries the request once", async () => {
+  let token = "token-expired";
+  const seen: string[] = [];
+  const streamer = (async (endpoint) => {
+    seen.push((endpoint as { apiToken?: string }).apiToken ?? "");
+    if (seen.length === 1) {
+      // The client (browser/desktop) renews in reaction to this rejection and
+      // writes the new token back while the gateway holds the request. Start
+      // the timer here, after the rejected token was read, so the test cannot
+      // race the renewal ahead of the request itself.
+      setTimeout(() => { token = "token-renewed"; }, 20);
+      throw new ModelRequestError('Model request failed with status 401: {"error":{"code":"invalid_token","message":"access token is not valid"}}', 401);
+    }
+    return answer();
+  }) as typeof streamModelTurn;
+  const controller = new AbortController();
+  const g = await startModelGateway({ ...ENDPOINT, apiToken: token }, POLICY, controller.signal, streamer, undefined, undefined, () => token);
+  try {
+    const response = await post(g, { messages: [{ role: "user", content: "after sleep" }], stream: false });
+    assert.equal(response.status, 200);
+    assert.deepEqual(seen, ["token-expired", "token-renewed"],
+      "the retry must carry the renewed token, not the rejected one");
+  } finally { await g.close(); }
+});
+
+test("waiting for a renewed token holds the run's deadlines still", async () => {
+  // A run whose turn budget is nearly spent must not be ended by the time the
+  // client needs to renew its token: the wait is the client's, not the run's.
+  let token = "token-expired";
+  let waits = 0;
+  let released = 0;
+  const streamer = (async (endpoint) => {
+    if ((endpoint as { apiToken?: string }).apiToken === "token-expired") {
+      setTimeout(() => { token = "token-renewed"; }, 20);
+      throw new ModelRequestError('Model request failed with status 401: {"error":{"code":"invalid_token","message":"access token is not valid"}}', 401);
+    }
+    return answer();
+  }) as typeof streamModelTurn;
+  const g = await startModelGateway({ ...ENDPOINT, apiToken: token }, POLICY, new AbortController().signal, streamer, undefined, {
+    progress: () => undefined,
+    beginExternalWait: () => { waits += 1; return () => { released += 1; }; },
+  }, () => token);
+  try {
+    assert.equal((await post(g, { messages: [{ role: "user", content: "after sleep" }], stream: false })).status, 200);
+    assert.equal(waits, 1, "the bounded renewal wait is an external wait");
+    assert.equal(released, 1, "the wait ends as soon as the renewal arrives");
+  } finally { await g.close(); }
+});
+
+test("an expiring credential with no renewal still fails as 401 after the bounded wait", async () => {
+  process.env.SCIENCE_AGENT_AUTH_RENEWAL_WAIT_MS = "30";
+  const streamer = (async () => {
+    throw new ModelRequestError('Model request failed with status 401: {"error":{"code":"invalid_token","message":"access token is not valid"}}', 401);
+  }) as typeof streamModelTurn;
+  const g = await startModelGateway({ ...ENDPOINT, apiToken: "expired" }, POLICY, new AbortController().signal, streamer, undefined, undefined, () => "expired");
+  try {
+    const response = await post(g, { messages: [{ role: "user", content: "no page" }], stream: false });
+    assert.equal(response.status, 401);
+  } finally {
+    delete process.env.SCIENCE_AGENT_AUTH_RENEWAL_WAIT_MS;
+    await g.close();
+  }
+});
+
+test("a custom key with an invalid_token 401 fails without waiting for a renewal", async () => {
+  const streamer = (async () => {
+    throw new ModelRequestError('Model request failed with status 401: {"error":{"code":"invalid_token","message":"access token is not valid"}}', 401);
+  }) as typeof streamModelTurn;
+  const g = await startModelGateway({ ...ENDPOINT, apiToken: "custom-key" }, POLICY, new AbortController().signal, streamer,
+    undefined, undefined, () => "custom-key", 0);
+  try {
+    const started = Date.now();
+    const response = await post(g, { messages: [{ role: "user", content: "custom key" }], stream: false });
+    assert.equal(response.status, 401);
+    assert.ok(Date.now() - started < 1_000, "no client rotates a custom key, so the failure must not wait");
+  } finally { await g.close(); }
+});
+
 test("gateway accounting and chat usage preserve reasoning values and missing reports in unary and streaming responses", async () => {
   for (const stream of [false, true]) for (const reasoningTokens of [undefined, null, 0, 71]) {
     const usage: ModelUsage = { inputTokens: 100, outputTokens: 80, totalTokens: 180, reasoningTokens };

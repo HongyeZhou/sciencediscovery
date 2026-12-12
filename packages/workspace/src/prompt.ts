@@ -232,7 +232,7 @@ ${skillItems}
 
 export interface WorkspacePromptGovernance {
   workflowInstructions?: string;
-  approvalMode?: "always_allow" | "ask_for_dangerous";
+  approvalMode?: "always_allow" | "ask_for_dangerous" | "auto";
   memoryGraphEnabled?: boolean;
   localRunnerAllowed?: boolean;
   /** Additional locations selected for this Session. */
@@ -363,6 +363,9 @@ export interface WorkspaceAgentOptions {
    *  fail the run once that token expires; resolving per request lets the run
    *  follow a rotation instead. */
   resolveModelToken?: () => string | undefined;
+  /** Bounds the wait after an expired-credential 401 for a token the client
+   *  can renew. Zero for a custom key: no client rotates it while we wait. */
+  modelTokenRenewalWaitMs?: number;
   createSkill?: (input: CreateSkillPackageRequest, signal?: AbortSignal) => Promise<SkillReviewDraftSummary>;
   enabledConnectorIds: ConnectorId[];
   extraTools?: WorkspaceToolOptions["extraTools"];
@@ -391,6 +394,8 @@ export interface WorkspaceAgentOptions {
   history?: AgentHistoryMessage[];
   /** Seed the restored conversation into the executor's model context on every run of an imported/research-copy session (#984). */
   seedModelContext?: boolean;
+  /** Reviewer findings for this turn, kept out of JiuwenSwarm's saved conversation. */
+  turnReviewFeedback?: string;
   artifactDownload?: WorkspaceToolOptions["artifactDownload"];
   materializeArtifact?: WorkspaceToolOptions["materializeArtifact"];
   declareArtifact?: WorkspaceToolOptions["declareArtifact"];
@@ -402,7 +407,7 @@ export interface WorkspaceAgentOptions {
   webFetch?: WorkspaceToolOptions["webFetch"];
   webSearch?: WorkspaceToolOptions["webSearch"];
   recordWebResult?: WorkspaceToolOptions["recordWebResult"];
-  approvalMode?: "always_allow" | "ask_for_dangerous";
+  approvalMode?: "always_allow" | "ask_for_dangerous" | "auto";
   /**
    * [windows-desktop] F6 (gap 1a, 0.B0 审查#5): the run executes on an
    * unsandboxed provider (Provider A). The JiuwenSwarm backend uses this to

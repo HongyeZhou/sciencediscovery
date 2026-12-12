@@ -199,6 +199,8 @@ export interface RecordExecutionOptions {
   runnerId?: string;
   /** Logical runner-local workspace. When set, generated files remain remote until explicit pull. */
   runnerWorkspaceKey?: string;
+  /** External Project root the control API validated; see the request field. */
+  workspaceExternalRoot?: string;
   runnerClient: RunnerClient;
   /** Outbound route for allowlisted sandbox traffic; see the request field. */
   sandboxEgressProxy?: ResolvedProxy;
@@ -751,6 +753,7 @@ export class ProvenanceRecorder {
     if (!options.workspaceSnapshot) throw new Error("Runner did not return a committed Workspace snapshot; file provenance was not inferred from mutable files");
     const manifest = await workspaceSnapshotManifest(this.versions, options.workspaceSnapshot, options.paths);
     const files = new Map(manifest.files.map((file) => [file.path, file]));
+    const links = new Set(manifest.links.map((link) => link.path));
     for (const path of options.paths) {
       // Runner's quota/change scan includes caches and installed dependencies.
       // They are not restorable artifacts when this immutable receipt excludes
@@ -758,6 +761,10 @@ export class ProvenanceRecorder {
       if (manifest.excludedPaths.some((directory) => path.startsWith(`${directory}/`))) continue;
       const logicalPath = options.artifactPathPrefix ? `${options.artifactPathPrefix}/${path}` : path;
       const file = files.get(path);
+      // A committed symlink carries no content hash, so it has no artifact
+      // derivation or workspace-file revision. The Runner's createdFiles and
+      // modifiedFiles keep listing it; only content-derived provenance skips it.
+      if (!file && links.has(path)) continue;
       if (!file) throw new Error(`Execution output is absent from its committed snapshot: ${path}`);
       await this.versions.verifyRef(file.content);
       const content = { hash: file.content.digest.slice(7), size: file.content.size };
@@ -971,6 +978,7 @@ export class ProvenanceRecorder {
         ...(options.skillPackagesRoot ? { skillPackagesRoot: options.skillPackagesRoot } : {}),
         ...(options.sandboxEgressProxy ? { sandboxEgressProxy: options.sandboxEgressProxy } : {}),
         ...(options.runnerWorkspaceKey ? { runnerWorkspaceKey: options.runnerWorkspaceKey } : {}),
+        ...(options.workspaceExternalRoot ? { workspaceExternalRoot: options.workspaceExternalRoot } : {}),
         ...(options.npuDevices?.length ? { npuDevices: options.npuDevices } : {}),
         workspaceRoot: options.workspaceRoot,
         ...(options.explicitHandoff ? { explicitHandoff: true } : {}),
@@ -1345,6 +1353,7 @@ export class ProvenanceRecorder {
         ...(options.skillPackagesRoot ? { skillPackagesRoot: options.skillPackagesRoot } : {}),
         ...(options.sandboxEgressProxy ? { sandboxEgressProxy: options.sandboxEgressProxy } : {}),
         ...(options.runnerWorkspaceKey ? { runnerWorkspaceKey: options.runnerWorkspaceKey } : {}),
+        ...(options.workspaceExternalRoot ? { workspaceExternalRoot: options.workspaceExternalRoot } : {}),
         ...(options.npuDevices?.length ? { npuDevices: options.npuDevices } : {}),
         workspaceRoot: options.workspaceRoot,
         ...(options.explicitHandoff ? { explicitHandoff: true } : {}),

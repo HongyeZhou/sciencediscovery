@@ -264,6 +264,7 @@ import {
 } from "@sciencediscovery/idea-tree";
 
 import { SessionStoreHttpError, SessionEvidenceLockedError } from "../store.js";
+import { ExternalWorkspaceError } from "../store/external-workspace.js";
 import { providerBadgeLabel, type ExecutionBadge, type ExecutionCapability } from "@sciencediscovery/execution-router";
 import { validateLiveProvider } from "../store/providers.js";
 import { ModelSecretKeyError, modelSecretKey, normalizeApiToken, warmModelSecretKey } from "../store/secrets.js";
@@ -873,9 +874,10 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   const teardownSessionKernels = async (
     sessionId: string,
     reason: string,
+    signal?: AbortSignal,
   ): Promise<{ count: number; reason: string } | undefined> => {
     try {
-      return await runnerClient.teardownKernels(sessionId, reason);
+      return await runnerClient.teardownKernels(sessionId, reason, signal);
     } catch (error) {
       runLog.warn("session_kernel_teardown_failed", {
         errorMessage: shortErrorMessage(error),
@@ -1042,6 +1044,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           // the desktop rotates on a timer. Read it when each review subagent
           // starts so a long deep review does not fail on its first token.
           resolveModelToken: () => store.getModelApiToken(selectedModel.id),
+          ...(store.isManagedCreditsModel(selectedModel.id) ? {} : { modelTokenRenewalWaitMs: 0 }),
           enabledConnectorIds: reviewerConnectorIds,
           executePython: async () => { throw new Error("Reviewer Specialist cannot execute code"); },
           executeShell: async () => { throw new Error("Reviewer Specialist cannot execute code"); },
@@ -1275,8 +1278,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   const webBackends = webSettingsBackends(jiuwenSwarm);
   // The UI's language as JiuwenSwarm's; remembered so that each page load does not rewrite JiuwenSwarm's config.
   let jiuwenSwarmLanguage: "en" | "zh" | undefined;
-  const syncJiuwenSwarmWeb = async () => jiuwenSwarm
-    ? await syncWebSettingsToJiuwenSwarm(jiuwenSwarm, store.getWebSettings(), (provider) => store.getWebProviderApiKey(provider))
+  const syncJiuwenSwarmWeb = async (signal?: AbortSignal) => jiuwenSwarm
+    ? await syncWebSettingsToJiuwenSwarm(jiuwenSwarm, store.getWebSettings(), (provider) => store.getWebProviderApiKey(provider), signal)
     : { ok: true };
   // Up to 5 retries, 3s apart: with one JiuwenSwarm+adapter shared by every process that starts an API
   // server (scripts/with-jiuwenswarm.sh), a server that is closed well inside that 15s window — as a
@@ -1295,13 +1298,18 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   const WEB_SYNC_RETRY_DELAYS_MS = [3_000, 3_000, 5_000, 10_000, 20_000];
   const jiuwenSwarmWebSyncAbort = new AbortController();
   // Boot companions that outlive a short-lived server's first request: the
-  // delayed model-secret-key warm and the first MCP catalog refresh. A test
-  // server can be closed well inside their delay, and both write into the data
-  // directory when they wake up (the refresh connects through the MCP gateway,
-  // which logs into `logs/`, and the key warm may create its key file). Teardown
-  // aborts this before it waits for the companions, so `closeApiServer()` really
-  // means "this process is done writing here" (#2365).
+  // delayed model-secret-key warm, the first MCP catalog refresh and the
+  // sample-session seed. A test server can be closed well inside their delay,
+  // and all three write into the data directory when they wake up (the refresh
+  // connects through the MCP gateway, which logs into `logs/`; the key warm may
+  // create its key file; the seed writes a sample session). Teardown aborts
+  // this before it waits for them, and then joins every handle — including the
+  // warm and the seed when the abort arrives after they already started — so
+  // `closeApiServer()` really means "this process is done writing here" (#2365).
   const bootWorkAbort = new AbortController();
+  const bootModelSecretKeyWarmDelayMs = dependencies.bootModelSecretKeyWarmDelayMs ?? 10_000;
+  const bootCatalogRefreshDelayMs = dependencies.bootCatalogRefreshDelayMs ?? 2_000;
+  const resolveBootModelSecretKey = dependencies.bootModelSecretKey ?? modelSecretKey;
   // [W33-1] The model-secret key is now resolved lazily ([W33-1] in
   // store.ts / custom-servers.ts: fresh installs skip the DPAPI unwrap —
   // a powershell.exe child measured ~5s inside the startup contention
@@ -1310,11 +1318,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   // instead of paying the spawn on a request. Best-effort: a failure here
   // surfaces only when real usage hits the same memoized promise, and
   // short-lived test servers simply never reach the 10s delay.
-  void ready.then(async () => {
-    await delay(10_000, undefined, { signal: bootWorkAbort.signal }).catch(() => undefined);
+  // This handle is what makes the close a drain: `bootWorkAbort` can stop a warm
+  // that has not started yet, but a warm already inside `modelSecretKey()` when
+  // the abort fires still writes its key file, so teardown awaits this promise.
+  const bootModelSecretKeyWarm = ready.then(async () => {
+    await delay(bootModelSecretKeyWarmDelayMs, undefined, { signal: bootWorkAbort.signal }).catch(() => undefined);
     // Aborted: a closing server must not start a key-file write of its own.
     if (bootWorkAbort.signal.aborted) return;
-    await modelSecretKey(resolve(config.dataDir, "model-secrets.key")).catch(() => undefined);
+    await resolveBootModelSecretKey(resolve(config.dataDir, "model-secrets.key")).catch(() => undefined);
   }).catch(() => undefined);
   // [W37-②] Two boot-window companions now wait for `ready` instead of
   // firing inside initialize_platform_services. E1's three-arm attribution
@@ -1329,8 +1340,12 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   // unchanged: the same warn lines fire on failure, the seed's store writes
   // stay serialized on the settingsMutationQueue, and a mid-seed failure
   // still rolls back for the next start to retry.
+  // The seed is fire-and-forget on the boot path (W37-1: awaiting it here parked
+  // seconds of DPAPI resolution inside the health gate), but its handle is kept
+  // so teardown can join it: a close during the seed's own writes waits for them.
+  let sampleSessionSeed: Promise<unknown> | undefined;
   const catalogBootRefresh = ready.then(async () => {
-    await delay(2_000, undefined, { signal: bootWorkAbort.signal }).catch(() => undefined);
+    await delay(bootCatalogRefreshDelayMs, undefined, { signal: bootWorkAbort.signal }).catch(() => undefined);
     // Teardown aborts this hook and then awaits it, so a closed server neither
     // starts a catalog refresh nor opens gateway connections after the close
     // (#2365: the refresh used to connect and log into the data directory while
@@ -1349,19 +1364,21 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       console.warn("MCP catalog was unavailable during API startup:", error);
     });
     if (config.sampleSession) {
-      void seedSampleSession(store).catch((error: unknown) => {
+      // Do not start the seed after teardown aborted: it writes like the other
+      // companions. A seed that had already started is joined by its handle
+      // below, so the abort never loses a write that is in flight.
+      if (bootWorkAbort.signal.aborted) return;
+      sampleSessionSeed = seedSampleSession(store).catch((error: unknown) => {
         apiLog.warn("sample_session_failed", { reason: shortErrorMessage(error) });
       });
     }
   }).catch(() => undefined);
-  if (jiuwenSwarm) {
-    void ready.then(async () => {
-      for (let attempt = 0; attempt < WEB_SYNC_RETRY_DELAYS_MS.length && !jiuwenSwarmWebSyncAbort.signal.aborted; attempt += 1) {
-        if ((await syncJiuwenSwarmWeb()).ok) return;
-        await delay(WEB_SYNC_RETRY_DELAYS_MS[attempt]!, undefined, { signal: jiuwenSwarmWebSyncAbort.signal }).catch(() => undefined);
-      }
-    }).catch(() => undefined);
-  }
+  const swarmWebBootSync = jiuwenSwarm ? ready.then(async () => {
+    for (const retryDelay of WEB_SYNC_RETRY_DELAYS_MS) {
+      if (jiuwenSwarmWebSyncAbort.signal.aborted || (await syncJiuwenSwarmWeb(jiuwenSwarmWebSyncAbort.signal)).ok) return;
+      await delay(retryDelay, undefined, { signal: jiuwenSwarmWebSyncAbort.signal });
+    }
+  }).catch(() => undefined) : undefined;
 
   /**
    * Register or re-probe one execution machine.
@@ -2108,6 +2125,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         return sendError(response, 405, "Unsupported research package operation");
       }
       if (await handleCustomMcpRequest(request, response, url, platform.customMcpServers, () => readJson(request), { broker: mcpBroker, registry: mcpRegistry, store })) return;
+      if (url.pathname === "/api/mcp/llm-wiki/settings") {
+        if (request.method === "GET") { sendJson(response, 200, platform.customMcpServers.wikiSettings()); return; }
+        if (request.method === "PUT") {
+          try { sendJson(response, 200, await platform.customMcpServers.saveWikiSettings(await readJson(request))); }
+          catch (error) { sendError(response, 400, error instanceof Error ? error.message : String(error)); }
+          return;
+        }
+      }
       if (request.method === "GET" && url.pathname === "/api/mcp/sources") {
         sendJson(response, 200, mcpRegistry.listManifests().map((manifest) => ({
           manifest,
@@ -3332,7 +3357,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         sendJson(response, 200, { deleted: skillId });
         return;
       }
-      const runnerManagement = url.pathname.match(/^\/api\/(?:remote-hosts|runners)\/([^/]+)\/(environment-setup|environment-revisions|environments(?:\/[^/]+(?:\/(?:install|uninstall))?)?|workspaces(?:\/[^/]+(?:\/files)?)?)$/);
+      const runnerManagement = url.pathname.match(/^\/api\/(?:remote-hosts|runners)\/([^/]+)\/(environment-setup|environment-revisions|environments(?:\/(?:validate-external|[^/]+(?:\/(?:install|uninstall|authorization))?))?|workspaces(?:\/[^/]+(?:\/files)?)?)$/);
       if (runnerManagement) {
         const hostId = decodePathParam(runnerManagement[1]!, "hostId");
         const host = store.getRemoteHost(hostId);
@@ -3366,7 +3391,8 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           sendJson(response, 200, { deleted: true });
           return;
         }
-        const body = request.method === "POST" ? await readJson(request) : undefined;
+        const body = request.method === "POST" || (request.method === "PUT" && operation.endsWith("/authorization"))
+          ? await readJson(request) : undefined;
         const result = await manageRunnerEnvironment(target, store, operation, request.method ?? "GET", body);
         // Mirroring the built-in catalog lists the Runner's environments, which the Runner
         // refuses until its setup reaches ready. Setup queries exist to report the states
@@ -3397,11 +3423,49 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         sendJson(response, 200, setup);
         return;
       }
+      if (request.method === "GET" && url.pathname === "/api/environments/default") {
+        sendJson(response, 200, { environmentId: store.getDefaultExternalEnvironmentId() ?? null });
+        return;
+      }
+      if (request.method === "PUT" && url.pathname === "/api/environments/default") {
+        const body = await readJsonValue<{ environmentId?: unknown }>(request);
+        if (body?.environmentId !== undefined && body.environmentId !== null
+          && typeof body.environmentId !== "string") {
+          return sendError(response, 400, "environmentId must be a string or null");
+        }
+        const environmentId = typeof body?.environmentId === "string" && body.environmentId.trim()
+          ? body.environmentId.trim()
+          : undefined;
+        if (environmentId) {
+          const environment = store.listEnvironments().find((candidate) => candidate.id === environmentId);
+          if (!environment || environment.kind !== "external") {
+            return sendError(response, 400, "Default environment must be an external environment");
+          }
+          if (environment.status !== undefined && environment.status !== "ready") {
+            return sendError(response, 400, `Environment ${environmentId} is ${environment.status}`);
+          }
+        }
+        await store.setDefaultExternalEnvironmentId(environmentId);
+        sendJson(response, 200, { environmentId: environmentId ?? null });
+        return;
+      }
       if (request.method === "GET" && url.pathname === "/api/environments") {
         const health = await runnerClient.health();
-        if (!health.scientificEnvs?.available) return sendError(response, 503, health.scientificEnvs?.unavailableReason ?? "Scientific environments are unavailable");
+        // External environments are usable before the managed starter is ready;
+        // only refuse when neither route is available.
+        if (!health.scientificEnvs?.available && !health.scientificEnvs?.external?.supported) {
+          return sendError(response, 503, health.scientificEnvs?.unavailableReason ?? "Scientific environments are unavailable");
+        }
         await syncScientificEnvironmentCatalog(store, runnerClient, provenanceRecorder);
         sendJson(response, 200, store.listEnvironments());
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/api/environments/validate-external") {
+        const body = await readJsonValue<{ interpreterPath?: unknown }>(request);
+        if (typeof body?.interpreterPath !== "string" || !body.interpreterPath.trim()) {
+          return sendError(response, 400, "interpreterPath is required");
+        }
+        sendJson(response, 200, await runnerClient.validateExternalEnvironment(body.interpreterPath));
         return;
       }
       if (request.method === "POST" && url.pathname === "/api/environments") {
@@ -3409,6 +3473,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         const environment = await runnerClient.createEnvironment(body);
         await syncScientificEnvironmentCatalog(store, runnerClient, provenanceRecorder);
         sendJson(response, 201, environment);
+        return;
+      }
+      const environmentAuthorizationMatch = url.pathname.match(/^\/api\/environments\/([^/]+)\/authorization$/);
+      if (environmentAuthorizationMatch && request.method === "PUT") {
+        const body = await readJsonValue<{ authorized?: unknown }>(request);
+        if (typeof body?.authorized !== "boolean") return sendError(response, 400, "authorized must be a boolean");
+        const environmentId = decodePathParam(environmentAuthorizationMatch[1]!, "environmentId");
+        sendJson(response, 200, await runnerClient.setExternalEnvironmentAuthorization(environmentId, body.authorized));
         return;
       }
       const environmentInstallMatch = url.pathname.match(/^\/api\/environments\/([^/]+)\/install$/);
@@ -3451,6 +3523,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       if (environmentMatch && request.method === "DELETE") {
         const environmentId = decodePathParam(environmentMatch[1]!, "environmentId");
         await runnerClient.deleteEnvironment(environmentId);
+        if (store.getDefaultExternalEnvironmentId() === environmentId) {
+          await store.setDefaultExternalEnvironmentId(undefined);
+        }
         await syncScientificEnvironmentCatalog(store, runnerClient, provenanceRecorder);
         sendJson(response, 200, { deleted: environmentId });
         return;
@@ -3549,7 +3624,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         try {
           // The catalog is a plain HTTPS download, so it follows the global
           // default proxy rather than any single provider's policy.
-          sendJson(response, 200, await modelCatalog.refresh(store.resolveProxy("inherit")));
+          sendJson(response, 200, await modelCatalog.refresh(await store.resolveDefaultProxy()));
         } catch (error) {
           if (error instanceof ModelCatalogFetchError) {
             // The previously installed snapshot is still in place; say what
@@ -3773,7 +3848,15 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       if (request.method === "POST" && url.pathname === "/api/projects") {
         const body = await readJson<CreateProjectRequest>(request);
-        const project = await store.createProject(body.name ?? "", body.settingsOverrides, body.remoteRunnerHostIds, body.runnerIds, body.description);
+        const externalRoot = typeof body.externalRoot === "string" ? body.externalRoot.trim() : undefined;
+        if (body.workspaceKind === "external" && !externalRoot) {
+          throw new SessionStoreHttpError("An external workspace Project needs a folder", 400);
+        }
+        if (body.workspaceKind !== "external" && externalRoot) {
+          throw new SessionStoreHttpError("A managed Project does not take an external folder", 400);
+        }
+        const project = await store.createProject(body.name ?? "", body.settingsOverrides, body.remoteRunnerHostIds, body.runnerIds, body.description,
+          body.workspaceKind === "external" ? externalRoot : undefined);
         try {
           const firstSession = await store.createSession(
             project.id,
@@ -3787,6 +3870,35 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
           await store.deleteProject(project.id, project.id);
           throw error;
         }
+        return;
+      }
+
+      const projectWorkspaceMatch = url.pathname.match(/^\/api\/projects\/([^/]+)\/workspace$/);
+      if (projectWorkspaceMatch && request.method === "GET") {
+        sendJson(response, 200, await store.projectWorkspaceStatus(projectWorkspaceMatch[1]!));
+        return;
+      }
+      if (projectWorkspaceMatch && request.method === "PUT") {
+        const projectId = projectWorkspaceMatch[1]!;
+        const body = await readJson<{ externalRoot?: unknown }>(request);
+        // A run or a live kernel is bound to the old folder. Refuse while a run
+        // is active, and stop the Project's persistent kernels/shells before
+        // the catalog starts naming another folder.
+        await store.assertProjectWorkspaceChangeAllowed(projectId);
+        const recordedFolder = await store.projectWorkspaceStatus(projectId);
+        for (const session of store.listSessions(projectId, "all")) {
+          try {
+            await runnerClient.teardownKernels(session.id, "The external workspace folder changed; persistent kernels and shell sessions were stopped");
+          } catch (error) {
+            // A missing folder can be replaced even when the Runner is
+            // unreachable; a healthy folder changes only after its kernels and
+            // shells were actually stopped.
+            if (recordedFolder.exists && recordedFolder.writable) {
+              throw new SessionStoreHttpError(`Could not stop the Project's persistent kernels and shell sessions; retry when the Runner is reachable (${error instanceof Error ? error.message : String(error)})`, 409, "PROJECT_WORKSPACE_BUSY");
+            }
+          }
+        }
+        sendJson(response, 200, await store.updateProjectExternalRoot(projectId, body.externalRoot));
         return;
       }
 
@@ -3871,12 +3983,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         // that residue is known, and the spend is what this sweep ends.
         await stopEvolveRunsForSessions(evolutionStore, evolveOrchestrator, impact.sessionIds,
           "the Project was deleted; this search was stopped");
-        const health = await runnerClient.health().catch(() => undefined);
-        if (health?.scientificEnvs?.available) {
-          for (const sessionId of impact.sessionIds) {
-            await runnerClient.teardownKernels(sessionId, "Project was deleted; persistent memory was lost");
-          }
-        }
+        const teardownDeadline = AbortSignal.timeout(5_000);
+        await Promise.all(impact.sessionIds.map(sessionId =>
+          teardownSessionKernels(sessionId, "Project was deleted; persistent memory was lost", teardownDeadline)));
         await store.deleteProject(projectMatch[1]!, body.confirmationId ?? "");
         exportPreviews.cancel(projectMatch[1]!);
         void Promise.all(impact.sessionIds.map(sid => ideaResearch.cleanup(projectMatch[1]!, sid))).catch(error => {
@@ -3903,7 +4012,14 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (state !== "active" && state !== "archived" && state !== "all") {
           return sendError(response, 400, "Session state must be active, archived, or all");
         }
-        sendJson(response, 200, store.listSessions(projectSessions[1]!, state as SessionListState));
+        const sessions = store.listSessions(projectSessions[1]!, state as SessionListState);
+        // One join for the whole page: a per-row run read here would turn every
+        // sidebar refresh into an N+1 against session-runs.
+        const activeRuns = await store.listActiveSessionRuns(sessions.map((session) => session.id));
+        sendJson(response, 200, sessions.map((session) => {
+          const activeRun = activeRuns.get(session.id);
+          return activeRun === undefined ? session : { ...session, activeRun };
+        }));
         return;
       }
       if (projectSessions && request.method === "POST") {
@@ -4042,6 +4158,42 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         ));
         return;
       }
+      const sessionEnvironmentMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/environment$/);
+      if (sessionEnvironmentMatch && request.method === "PUT") {
+        const sessionId = sessionEnvironmentMatch[1]!;
+        const body = await readJsonValue<{ mode?: unknown; environmentId?: unknown }>(request);
+        const mode = body?.mode;
+        if (mode !== "inherit" && mode !== "managed" && mode !== "external") {
+          return sendError(response, 400, "mode must be inherit, managed, or external");
+        }
+        if (mode === "external" && (typeof body.environmentId !== "string" || !body.environmentId.trim())) {
+          return sendError(response, 400, "environmentId is required for mode=external");
+        }
+        const selection: import("@sciencediscovery/schema").SessionEnvironmentSelection = mode === "external"
+          ? { environmentId: String(body.environmentId).trim(), mode }
+          : { mode };
+        if (await sessionHasActiveRun(store, sessionId)) {
+          return sendError(response, 409, "Cannot change the Session environment during an active run");
+        }
+        try {
+          const previous = store.getSessionSettings(sessionId).effective.externalEnvironmentId;
+          const settings = await store.setSessionEnvironment(sessionId, selection);
+          // A persistent kernel belongs to the previous environment; the next
+          // execution must build a new one rather than silently keep the old
+          // one. Re-selecting the effective value changes nothing, so the
+          // kernel keeps its memory. Teardown is best-effort after the write:
+          // the selection is already stored, and a failed teardown must not
+          // report the write as rejected.
+          if (settings.effective.externalEnvironmentId !== previous) {
+            await teardownSessionKernels(sessionId, "Environment selection changed; persistent memory was lost");
+          }
+          sendJson(response, 200, settings);
+        } catch (error) {
+          const status = error instanceof SessionStoreHttpError ? error.statusCode : 400;
+          return sendError(response, status, error instanceof Error ? error.message : "Environment selection rejected");
+        }
+        return;
+      }
       const sessionThinkingControlsMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/thinking-controls$/);
       if (sessionThinkingControlsMatch && request.method === "GET") {
         if (!store.getSession(sessionThinkingControlsMatch[1]!)) return sendError(response, 404, "Session not found");
@@ -4071,9 +4223,20 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (isArchive) {
           await teardownSessionKernels(sessionArchiveMatch[1]!, "Session was archived; persistent memory was lost");
         }
-        const updated = isArchive
-          ? await store.archiveSession(sessionArchiveMatch[1]!)
-          : await store.restoreSession(sessionArchiveMatch[1]!);
+        const sessionId = sessionArchiveMatch[1]!;
+        if (!isArchive) conversationalConfiguration().cancelArchivedRequests(sessionId);
+        const updated = isArchive ? await store.archiveSession(sessionId) : await store.restoreSession(sessionId);
+        if (isArchive) {
+          // Archiving has already committed. Configuration cleanup must not
+          // turn that successful user action into a misleading HTTP 500.
+          try {
+            conversationalConfiguration().cancelArchivedRequests(sessionId);
+          } catch (error) {
+            runLog.warn("archive_configuration_cancel_failed", {
+              sessionId, errorMessage: shortErrorMessage(error),
+            });
+          }
+        }
         sendJson(response, 200, updated);
         return;
       }
@@ -4888,7 +5051,11 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
         if (!Number.isFinite(after) || after < 0) return sendError(response, 400, "after must be a non-negative number");
         const wantsSse = /\btext\/event-stream\b/.test(request.headers.accept ?? "");
         if (wantsSse) {
-          await streamStoredRunEvents(response, store, sessionId, runId, Math.floor(after), true);
+          // `statusOnly` keeps the sidebar's background watchers from replaying
+          // a long turn just to learn its terminal state, without adding a new
+          // events endpoint or subscription channel.
+          const statusOnly = url.searchParams.get("statusOnly") === "1";
+          await streamStoredRunEvents(response, store, sessionId, runId, Math.floor(after), true, statusOnly);
         } else {
           if (!await store.getSessionRun(sessionId, runId)) return sendError(response, 404, "Run not found");
           sendJson(response, 200, await store.listSessionRunEvents(sessionId, runId, Math.floor(after)));
@@ -5703,6 +5870,7 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       // generic 500 an unclassified fault gets (#1540).
       const packageRefusal = researchPackageRefusal(error, requestPath);
       if (error instanceof ApiStatusError) sendError(response, error.statusCode, message, error.code, error.details);
+      else if (error instanceof ExternalWorkspaceError) sendError(response, error.statusCode, message, error.code);
       else if (error instanceof StartupUnavailableError) {
         // The reason is logged for an operator; the caller gets the state, not
         // an initialization error (a validation message here used to answer 400).
@@ -5789,7 +5957,9 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
       }
       else if (error instanceof RunnerHttpError
         && [400, 404, 409].includes(error.statusCode)
-        && ((request.method === "POST" && /^\/api\/environments(?:\/[^/]+\/(?:install|uninstall))?$/.test(requestPath))
+        && (requestPath.endsWith("/environments/validate-external")
+          || requestPath.endsWith("/authorization")
+          || (request.method === "POST" && /^\/api\/environments(?:\/[^/]+\/(?:install|uninstall))?$/.test(requestPath))
           || (request.method === "DELETE" && /^\/api\/environments\/[^/]+$/.test(requestPath)))) {
         sendError(response, error.statusCode, message);
       }
@@ -5827,18 +5997,24 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
   const closed = new Promise<void>((resolveClose) => { resolveClosed = resolveClose; });
   const cleanup = () => cleanupPromise ??= (async () => {
     reviewerAuditCoordinator.close();
+    bootWorkAbort.abort();
+    jiuwenSwarmWebSyncAbort.abort();
     // Startup may still be opening stores when a short-lived test server is
     // closed. Wait for that work to settle before closing the store; otherwise
     // its async writers can access a data directory after the caller removes it.
     await ready.catch(() => undefined);
     // Cancel the boot companions before waiting for them: the order is "cancel
-    // the external waits, then drain". Aborting first is what keeps
-    // `catalogBootRefresh` from starting a refresh while teardown is running;
-    // awaiting it afterwards is what keeps its own logging out of the window
-    // between this close returning and the caller removing the directory.
-    bootWorkAbort.abort();
-    jiuwenSwarmWebSyncAbort.abort();
+    // the external waits, then drain". Aborting first is what keeps a companion
+    // from starting its work while teardown is running: `catalogBootRefresh`
+    // from opening gateway connections, the warm from creating a key file.
     await catalogBootRefresh;
+    // Then join what the abort cannot cancel: a key resolution or a seed that
+    // had already started when the abort fired. Awaiting them is what keeps
+    // their writes out of the window between this close returning and the
+    // caller removing the directory (#2365).
+    await bootModelSecretKeyWarm;
+    await sampleSessionSeed;
+    await swarmWebBootSync;
     await exportPreviews.close();
     await packageExports.close();
     // Deletions answer from the catalog and reclaim files afterwards; leaving
@@ -5979,9 +6155,6 @@ export function createApiServer(config = loadServerConfig(), dependencies: ApiSe
     void processConfigurationTimers().catch((error) => apiLog.warn("configuration_timer_failed", { errorMessage: shortErrorMessage(error) }));
   })().catch(() => undefined);
   server.once("close", () => { configurationClosed = true; clearInterval(configurationTimer); });
-  server.on("close", () => {
-    store.close();
-  });
   patchEphemeralCallback(server);
   return server;
 }

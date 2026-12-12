@@ -42,8 +42,10 @@ import { expect, test, type Page } from "@playwright/test";
 import {
   TOKEN,
   TOKEN_STORAGE_KEY,
+  CREATED_AT,
   installMockApi,
   makeSession,
+  makeSessionWithTranscript,
   type Mock,
 } from "./fixtures.js";
 
@@ -77,7 +79,9 @@ test.beforeEach(async ({ page }) => {
 
 test.describe("SessionBar", () => {
   test("the panel control opens the panel and hands over to its own collapse", async ({ page }) => {
-    await installMockApi(page, { sessions: [makeSession()] });
+    // The bar's only entry is this header, and an empty Session is the welcome
+    // page with no header (#2217): the fixture opens a conversation that has one.
+    await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
     await page.goto("/");
 
     const panel = page.locator(".workspace-panel");
@@ -104,7 +108,9 @@ test.describe("SessionBar", () => {
   });
 
   test("the rename prompt refuses an empty name and Escape keeps the old one", async ({ page }) => {
-    const mock = await installMockApi(page, { sessions: [makeSession()] });
+    // The bar's only entry is this header, and an empty Session is the welcome
+    // page with no header (#2217): the fixture opens a conversation that has one.
+    const mock = await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
     await page.goto("/");
 
     const title = page.locator(".task-head-title");
@@ -251,7 +257,40 @@ test.describe("确认框", () => {
     const confirm = page.getByRole("dialog", { name: "开放网络" });
     await expect(confirm).toContainText("确定要这样吗？");
     expect(writes()).toHaveLength(0);
-    await confirm.locator(".modal-footer").getByRole("button", { name: "取消", exact: true }).click();
+
+    // #2427 draws the question as one decision: a ~400×173px panel holding the
+    // title, the consequence and the two answers, with no chip, no × and no
+    // rules, over a scrim that dims without blurring. The × is gone, so Escape
+    // is checked here as the keyboard exit that has to stay reachable.
+    // The panel animates in (modalIn, 200ms): measure once it has settled, or
+    // the box is a mid-transition scale rather than the layout's size.
+    await confirm.evaluate(async (el) => {
+      await Promise.all(el.getAnimations({ subtree: true }).map((animation) => animation.finished));
+    });
+    const box = (await confirm.boundingBox())!;
+    expect(box.width).toBeGreaterThanOrEqual(396);
+    expect(box.width).toBeLessThanOrEqual(404);
+    expect(box.height).toBeGreaterThanOrEqual(166);
+    expect(box.height).toBeLessThanOrEqual(182);
+    await expect(confirm.locator(".modal-close")).toHaveCount(0);
+    await expect(confirm.locator(".modal-eyebrow")).toHaveCount(0);
+    await expect(confirm.getByRole("button", { name: "确定", exact: true })).toBeVisible();
+    const shell = await confirm.evaluate((el) => ({
+      blur: getComputedStyle(el.closest(".modal-backdrop")!).backdropFilter,
+      footerRule: getComputedStyle(el.querySelector(".modal-footer")!).borderTopWidth,
+      headerRule: getComputedStyle(el.querySelector(".modal-header")!).borderBottomWidth,
+    }));
+    expect(shell).toEqual({ blur: "none", footerRule: "0px", headerRule: "0px" });
+
+    await page.keyboard.press("Escape");
+    await expect(confirm).toHaveCount(0);
+    await expect(none).toHaveAttribute("aria-pressed", "true");
+    expect(writes()).toHaveLength(0);
+
+    // The footer's 取消 is the other way out, and it writes nothing either.
+    await open.click();
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole("button", { name: "取消", exact: true }).click();
     await expect(confirm).toHaveCount(0);
     await expect(none).toHaveAttribute("aria-pressed", "true");
     expect(writes()).toHaveLength(0);
@@ -259,7 +298,7 @@ test.describe("确认框", () => {
     // Accepting writes the open mode once and says it landed.
     await open.click();
     await expect(confirm).toBeVisible();
-    await confirm.getByRole("button", { name: "开放网络", exact: true }).click();
+    await confirm.getByRole("button", { name: "确定", exact: true }).click();
     await expect(open).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator(".toast.toast-info")).toContainText("沙箱网络已保存");
     expect(writes()).toHaveLength(1);
@@ -420,6 +459,11 @@ test.describe("sidebar", () => {
 
     // The width the reader asked for is still theirs, like the panel's state.
     await expect(shell).toHaveClass(/sidebar-hidden/u);
+    // The way back is drawn by the header an empty Session still has to keep for
+    // it (#2217 review F1/F3). Wait for the welcome page to be the page first, so
+    // this is asserted in the settled state and not in the frame before it.
+    await expect(page.locator(".landing")).toBeVisible();
+    await expect(page.locator(".task-head-title")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "显示侧栏" })).toBeVisible();
   });
 
@@ -487,16 +531,18 @@ test.describe("sidebar", () => {
 
   test("an open panel caps the dragged column instead of folding it away", async ({ page }) => {
     await page.setViewportSize({ width: 1300, height: 800 });
-    await installMockApi(page, { sessions: [makeSession()] });
+    // The panel's only entry is the header's 工作区面板 button, and an empty
+    // Session is the welcome page with no header (#2217): open a conversation.
+    await installMockApi(page, { sessions: [makeSessionWithTranscript()] });
     await page.goto("/");
     await page.locator(".side-session-name", { hasText: "晶体结构分析" }).click();
     await page.getByRole("button", { name: "工作区面板" }).click();
     await expect(page.locator(".workspace-panel")).toBeVisible();
 
-    // 1300 - 76 - 480 - 348 = 396: the column stops where the panel's floor
+    // 1300 - 84 - 480 - 348 = 388: the column stops where the panel's floor
     // and the composer's floor still fit, and it does not fold itself away.
     await dragSidebar(page, 400);
-    expect(await sidebarWidth(page)).toBeLessThanOrEqual(396);
+    expect(await sidebarWidth(page)).toBeLessThanOrEqual(388);
     await expect(page.locator(".workspace-panel")).toBeVisible();
     await expect(page.locator(".app-shell")).not.toHaveClass(/sidebar-hidden/u);
 
@@ -542,5 +588,46 @@ test.describe("sidebar", () => {
     expect(await sidebarWidth(page)).toBe(240);
 
     expect(await dividerColumns(page, 1)).toEqual([]);
+  });
+
+  test("the folded welcome page starts at the top, and its toggle is the only control drawn", async ({ page }) => {
+    await page.setViewportSize({ height: 900, width: 1280 });
+    await installMockApi(page, { sessions: [makeSession()] });
+    await page.goto("/");
+    await page.getByRole("button", { name: "收起侧栏" }).click();
+    await page.reload();
+
+    // The welcome page is the settled page, not the in-flight frame the header
+    // is briefly drawn in (#2217 review F3).
+    const landing = page.locator(".landing");
+    await expect(landing).toBeVisible();
+    await expect(page.locator(".task-head-title")).toHaveCount(0);
+
+    // Only the toggle is drawn — not the bar the empty Session no longer has.
+    const toggle = page.getByRole("button", { name: "显示侧栏" });
+    await expect(toggle).toBeVisible();
+
+    // The row that carries the way back must not take a header's height out of
+    // the page: the welcome page starts where the session area starts (#2217
+    // review F5). Polled, because the resumed Session remounts the page once more
+    // when its (empty) record lands.
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const main = document.querySelector(".main-area");
+          const landing = document.querySelector(".landing");
+          if (main === null || landing === null) return null;
+          return landing.getBoundingClientRect().top - main.getBoundingClientRect().top;
+        }),
+      )
+      .toBeLessThanOrEqual(1);
+    await expect(page.locator(".view-toggle")).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "工作区面板" })).toHaveCount(0);
+    const head = page.locator(".task-head.is-landing");
+    await expect(head).toHaveCount(1);
+    const box = await head.boundingBox();
+    expect(box).not.toBeNull();
+    // 18px icon + the button's padding; a whole bar would be var(--d-head).
+    expect(box!.height).toBeLessThan(48);
   });
 });
